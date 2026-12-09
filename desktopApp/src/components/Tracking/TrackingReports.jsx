@@ -1,8 +1,8 @@
-import {getWorkspaceDateRange,trackingReportOptions} from '../../../../shared/trackingReportQuery.mjs';
+import {getWorkspaceDateRange,trackingReportOptions,trackingReportPreviewOptions,invalidateTrackingReportPreviews} from '../../../../shared/trackingReportQuery.mjs';
 import { formatPersonalPause } from '../../../../shared/personalPauseDuration.mjs';
 import {prefetchScreenshotDetails} from '../../services/trackingReadPrefetch';
 import { memo, useContext, useEffect, useMemo, useState, lazy, Suspense } from 'react';
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { CameraOff, ChevronRight, ImageOff, Loader2, RefreshCw } from 'lucide-react';
 import WorkspaceContext from '../../context/WorkspaceContext';
 import { 
@@ -125,24 +125,24 @@ export default function TrackingReports({ team = false, initialFilters = {} }) {
   const options=useMemo(()=>trackingReportOptions(scope,filterKey,team,fromDate,toDate,userId,getReports),[scope,filterKey,team,fromDate,toDate,userId]);
   const key=options.queryKey;
   const query=useInfiniteQuery({...options,enabled:Boolean(workspaceId)});
-  const sessionIds=[...new Set(query.data?.pages.flatMap(page=>page.sessions.map(session=>session._id))||[])];
-  const previews=useQuery({
-    queryKey:['tracking-private',scope,'report-previews',filterKey,sessionIds],
-    enabled:sessionIds.length>0&&query.data.pages.some(page=>page.sessions.some(session=>session.previewsLoaded===false)),
-    placeholderData:(previous,previousQuery)=>previousQuery?.queryKey[1]===scope&&previousQuery.queryKey[3]===filterKey?previous:undefined,
-    queryFn:async({signal})=>Promise.all(Array.from({length:Math.ceil(sessionIds.length/20)},(_,index)=>getReportPreviews({...JSON.parse(filterKey),sessionIds:sessionIds.slice(index*20,(index+1)*20).join(',')},signal))),
-    staleTime:15000,gcTime:5*60*1000,retry:false
-  });
+  const previewOptions = useMemo(() => trackingReportPreviewOptions(key, query.data?.pages, getReportPreviews), [key, query.data?.pages]);
+  const previewQueries = useQueries({ queries: previewOptions });
+  const retryPreviewById = new Map();
+  for (const [index, preview] of previewQueries.entries()) {
+    if (!preview.isError) continue;
+    for (const id of previewOptions[index].queryKey.at(-1)) retryPreviewById.set(id, preview.refetch);
+  }
 
   const data = useMemo(
-    () =>
-      query.data
-        ? {
-            ...query.data.pages[0],
-            sessions: [...new Map(query.data.pages.flatMap(page => page.sessions).map(session => {const enrichment=previews.data?.flatMap(page=>page.sessions||[]).find(row=>row._id===session._id);return [session._id,{...session,...enrichment}];})).values()]
-          }
-        : null,
-    [query.data,previews.data]
+    () => {
+      if (!query.data) return null;
+      const previewRows = new Map(previewQueries.flatMap(preview => (preview.data?.sessions || []).map(row => [row._id, row])));
+      const sessions = new Map(query.data.pages.flatMap(page => page.sessions.map(session => [
+        session._id, { ...session, ...previewRows.get(session._id) },
+      ])));
+      return { ...query.data.pages[0], sessions: [...sessions.values()] };
+    },
+    [query.data, previewQueries]
   );
 
   const error = query.error ? errorMessage(query.error) : '';
@@ -151,17 +151,32 @@ export default function TrackingReports({ team = false, initialFilters = {} }) {
   // Realtime updates
   useEffect(() => {
     let timer;
+    let refreshSummary = false;
+    const screenshotSessions = new Set();
     const refresh = e => {
-      if (!/^(tracking:|attendance:)/.test(e.detail?.type || '')) return;
+      const { type = '', payload } = e.detail || {};
+      if (!/^(tracking:|attendance:)/.test(type)) return;
+      if (payload?.workspaceId && String(payload.workspaceId) !== String(workspaceId)) return;
+      if (type === 'tracking:screenshot-updated' && payload?.sessionId) screenshotSessions.add(String(payload.sessionId));
+      else refreshSummary = true;
       clearTimeout(timer);
-      timer = setTimeout(() => {client.invalidateQueries({ queryKey: key }, {cancelRefetch:false});client.invalidateQueries({queryKey:['tracking-private',scope,'report-previews']},{cancelRefetch:false});}, 250);
+      timer = setTimeout(() => {
+        if (refreshSummary) {
+          void client.invalidateQueries({ queryKey: key }, { cancelRefetch: false });
+          void invalidateTrackingReportPreviews(client, scope);
+        } else {
+          void invalidateTrackingReportPreviews(client, scope, screenshotSessions);
+        }
+        refreshSummary = false;
+        screenshotSessions.clear();
+      }, 250);
     };
     window.addEventListener('flowtask:realtime', refresh);
     return () => {
       clearTimeout(timer);
       window.removeEventListener('flowtask:realtime', refresh);
     };
-  }, [client, key,scope]);
+  }, [client, key, scope, workspaceId]);
 
   const handlePresetClick = (presetId) => {
     setActivePreset(presetId);
@@ -334,7 +349,7 @@ export default function TrackingReports({ team = false, initialFilters = {} }) {
 
               {/* Screenshot Thumbnails Row (Replaces "Timeline and screenshots" button) */}
               <div className="pt-1">
-                {s.previewsLoaded===false ? (<div className="text-xs text-gray-500" role="status">{previews.error ? <button type="button" className="underline" onClick={()=>previews.refetch()}>Retry screenshot previews</button> : 'Loading screenshot previews...'} <button type="button" className="ml-2 text-blue-600 underline" onClick={()=>setSelectedSessionForDetails(s)}>View tracking details</button></div>) : hasScreenshots ? (
+                {s.previewsLoaded===false ? (<div className="text-xs text-gray-500" role="status">{retryPreviewById.has(s._id) ? <button type="button" className="underline" onClick={()=>retryPreviewById.get(s._id)()}>Retry screenshot previews</button> : 'Loading screenshot previews...'} <button type="button" className="ml-2 text-blue-600 underline" onClick={()=>setSelectedSessionForDetails(s)}>View tracking details</button></div>) : hasScreenshots ? (
                   <div className="flex items-center gap-2.5 overflow-x-auto pb-1.5 scrollbar-thin">
                     {screenshots.map((sc) => (
                       <TimelineThumbnail

@@ -32,6 +32,18 @@ export async function contextFor(workspaceId, userId, options) {
   if (ctx.status !== 'active' || ctx.kind === 'guest') fail('Active workspace membership required', 403);
   return ctx;
 }
+
+// A bounded list of already-located session records needs only its owners
+// and linked projects. The existing visibility policy still authorizes them.
+export async function contextForTrackingRecords(workspaceId, viewerId, sessions) {
+  const related = sessions.filter(session => id(session.user) !== id(viewerId));
+  const projectIds = [...new Set(related.flatMap(session => (session.segments || [])
+    .flatMap(segment => [segment.project, segment.attributedProject])).map(id).filter(Boolean))];
+  const projectRecords = projectIds.length ? await Board.find({ workspaceId, _id: { $in: projectIds }, isDeleted: { $ne: true } })
+    .select(trackingProjectFields).lean() : [];
+  const memberIds = [...new Set([id(viewerId), ...related.map(session => id(session.user))])];
+  return contextFor(workspaceId, viewerId, { readOnly: true, memberIds, projectRecords });
+}
 export async function policyFor(workspaceId, dbSession = null) {
   const defaults={workspaceId,monitoringEnabled:true,intervalSeconds:600,idleThresholdSeconds:60,retentionDays:365,includePreAssignment:false,revision:1,monitors:'primary',blur:false,excludedDisplayIds:[],excludeWindowTitles:[],personalPauseEnabled:true,remindersEnabled:false,reminderDelayMinutes:15,reminderCooldownMinutes:60};
   const stored=await TrackingPolicy.findOne({workspaceId}).session(dbSession).lean();
@@ -287,16 +299,28 @@ export async function reconcileSession(sessionId,prepared=null) {
   }
   fail('Work session is busy; retry', 409);
 }
+async function loadReconciliationDependencies(workspaceId, sessions, attendanceRows = null) {
+  const taskIds = [...new Set(sessions.flatMap(session => (session.segments || [])
+    .flatMap(segment => [segment.task, segment.candidateTask])).filter(Boolean).map(id))];
+  const [tasks, attendance] = await Promise.all([
+    taskIds.length ? Card.find({ workspaceId, _id: { $in: taskIds } }).select('+assignmentEvents').lean() : [],
+    attendanceRows || AttendanceSession.find({ workspaceId, _id: { $in: sessions.map(session => session.attendanceSession) } }).lean()
+  ]);
+  const known = new Set(tasks.map(task => id(task._id)));
+  const missing = taskIds.filter(key => !known.has(key));
+  const archived = missing.length ? await TaskAssignmentEvent.find({ workspaceId, task: { $in: missing } })
+    .sort({ at: 1, sequence: 1 }).lean() : [];
+  return { tasks, archived, attendanceById: new Map(attendance.map(row => [id(row._id), row])) };
+}
+
 export async function reconcileReadSessions(sessions,ctx,scope,attendanceRows=null){
   if(!sessions.length)return [];
-  const taskIds=[...new Set(sessions.flatMap(s=>s.segments.flatMap(v=>[v.task,v.candidateTask])).filter(Boolean).map(id))];
-  const [tasks,attendance,policy]=await Promise.all([taskIds.length?Card.find({_id:{$in:taskIds}}).select('+assignmentEvents').lean():[],
-    attendanceRows||AttendanceSession.find({_id:{$in:sessions.map(s=>s.attendanceSession)}}).lean(),policyFor(ctx.workspaceId)]);
-  const missing=taskIds.filter(key=>!(tasks||[]).some(t=>id(t)===key));
-  const archived=missing.length?await TaskAssignmentEvent.find({task:{$in:missing}}).sort({at:1,sequence:1}).lean():[];
+  const [{ tasks, archived, attendanceById }, policy] = await Promise.all([
+    loadReconciliationDependencies(ctx.workspaceId, sessions, attendanceRows), policyFor(ctx.workspaceId)
+  ]);
   const result=[];
   // Bounded writes/reconciliation; closed history uses batched dependencies.
-  for(let offset=0;offset<sessions.length;offset+=4){result.push(...await Promise.all(sessions.slice(offset,offset+4).map(session=>reconcileSession(session._id,{session,tasks,archived,attendance:attendance.find(a=>id(a)===id(session.attendanceSession))||null,policy,projects:scope.projectMap,ownerContext:id(session.user)===id(ctx.userId)?ctx:null}))));}
+  for(let offset=0;offset<sessions.length;offset+=4){result.push(...await Promise.all(sessions.slice(offset,offset+4).map(session=>reconcileSession(session._id,{session,tasks,archived,attendance:attendanceById.get(id(session.attendanceSession))||null,policy,projects:scope.projectMap,ownerContext:id(session.user)===id(ctx.userId)?ctx:null}))));}
   return result.filter(Boolean);
 }
 export async function reconcileWorkspaceSessions(workspaceId = getActiveWorkspaceId()) {
@@ -307,7 +331,31 @@ export async function reconcileWorkspaceSessions(workspaceId = getActiveWorkspac
       .sort({ status: -1, updatedAt: -1 }).select('_id status startedAt').limit(200).lean();
     const open = recent.filter(s => s.status !== 'CLOSED');
     const workBreak = open.length ? await readWorkBreak(workspaceId, new Date(Math.min(...open.map(s => +s.startedAt)))) : null;
-    for (const s of recent) { try { await reconcileSession(s._id,{workBreak}); } catch (e) { console.error('[Tracking] reconciliation:', e.message); } }
+    const reconcileOne = async (sessionId, prepared) => {
+      try { await reconcileSession(sessionId, prepared); }
+      catch (error) { console.error('[Tracking] reconciliation:', error.message); }
+    };
+    for (const session of open) await reconcileOne(session._id, { workBreak });
+    const closed = recent.filter(session => session.status === 'CLOSED');
+    const batchSize = 16;
+    for (let offset = 0; offset < closed.length; offset += batchSize) {
+      const entries = closed.slice(offset, offset + batchSize);
+      try {
+        // Closed sessions still consume late task assignment events. Load
+        // dependencies once per small batch and reconcile writes in order.
+        const sessions = await WorkSession.find({ workspaceId, _id: { $in: entries.map(session => session._id) }, status: 'CLOSED' }).lean();
+        const { tasks, archived, attendanceById } = await loadReconciliationDependencies(workspaceId, sessions);
+        const byId = new Map(sessions.map(session => [id(session._id), session]));
+        for (const entry of entries) {
+          const session = byId.get(id(entry._id));
+          await reconcileOne(entry._id, session ? { session, tasks, archived,
+            attendance: attendanceById.get(id(session.attendanceSession)) || null } : null);
+        }
+      } catch (error) {
+        console.error('[Tracking] reconciliation batch:', error.message);
+        for (const entry of entries) await reconcileOne(entry._id);
+      }
+    }
   });
 }
 export function publicWorkSession(session, at = new Date()) {

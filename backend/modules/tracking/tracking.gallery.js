@@ -1,5 +1,5 @@
 import {WorkSession,ActivityInterval,TrackingScreenshot} from './tracking.models.js';
-import {contextFor,authorizeRecord,objectId,fail} from './tracking.service.js';
+import {contextForTrackingRecords,authorizeRecord,objectId,fail} from './tracking.service.js';
 import {readVisibilityScope} from './tracking.visibility.js';
 import mongoose from 'mongoose';
 import {segmentFilter,matchesSegment} from './tracking.dashboard.js';
@@ -22,11 +22,12 @@ function compact(s,interval,session){
 }
 export async function gallery(workspaceId,userId,query){
   const session=await WorkSession.findOne({_id:objectId(query.sessionId),workspaceId}).select('-operations -audit').lean();
-  const ctx=await contextFor(workspaceId,userId,{readOnly:true});
+  if(!session)fail('Record not found',404);
+  const ctx=await contextForTrackingRecords(workspaceId,userId,[session]);
   // Capture history can be visible after a department transfer even when the
   // session started elsewhere. Each image still requires its historical scope.
-  const visibility=await readVisibilityScope(ctx),scope=visibility.history(session?.user);
-  await authorizeRecord(ctx,session?{...session,departmentIdsAtStart:scope??session.departmentIdsAtStart}:null,'tracking.view_screenshots');
+  const visibility=await readVisibilityScope(ctx),scope=visibility.history(session.user);
+  await authorizeRecord(ctx,{...session,departmentIdsAtStart:scope??session.departmentIdsAtStart},'tracking.view_screenshots');
   segmentFilter(query);const segments=session.segments.filter(s=>matchesSegment(s,query));
   return cachedTrackingRead({workspaceId,viewerId:userId,kind:'gallery',query:{...query,revision:session.revision},access:trackingAccessFingerprint(ctx,visibility),ttlMs:90000},async()=>{
   const intervalFilter=segments.length?{$or:segments.map(s=>({startedAt:{$lt:s.endedAt||new Date()},endedAt:{$gt:s.startedAt}}))}:{_id:{$in:[]}};
@@ -47,15 +48,17 @@ export async function gallery(workspaceId,userId,query){
 }
 export async function authorizedScreenshot(workspaceId,userId,screenshotId,{ready=false,includeInterval=false}={}){
   const tenant=new mongoose.Types.ObjectId(String(workspaceId)),key=new mongoose.Types.ObjectId(objectId(screenshotId));
-  const [ctx,records]=await Promise.all([contextFor(workspaceId,userId,{readOnly:true}),TrackingScreenshot.aggregate([
+  const [record]=await TrackingScreenshot.aggregate([
     {$match:{workspaceId:tenant,_id:key,status:ready?'READY':{$ne:'DELETED'},...alive()}},
     {$lookup:{from:WorkSession.collection.name,let:{session:'$session',owner:'$user'},pipeline:[{$match:{workspaceId:tenant,$expr:{$and:[{$eq:['$_id','$$session']},{$eq:['$user','$$owner']}]}}},{$project:{workspaceId:1,user:1,segments:1,departmentIdsAtStart:1}}],as:'_session'}},
     ...(includeInterval?[{$lookup:{from:ActivityInterval.collection.name,let:{interval:'$interval',session:'$session',owner:'$user'},pipeline:[{$match:{workspaceId:tenant,...alive(),$expr:{$and:[{$eq:['$_id','$$interval']},{$eq:['$session','$$session']},{$eq:['$user','$$owner']}]}}},{$project:{digest:0,capturePolicy:0}}],as:'_interval'}}]:[])
-  ]).option({maxTimeMS:10000})]);
-  const record=records[0];if(!record)fail('Screenshot not found',404);
+  ]).option({maxTimeMS:10000});
+  if(!record)fail('Screenshot not found',404);
   const {_session,_interval,...s}=record,session=_session?.[0],interval=_interval?.[0]||null;
+  if(!session)fail('Screenshot not found',404);
+  const ctx=await contextForTrackingRecords(workspaceId,userId,[session]);
   await readVisibilityScope(ctx);
-  await authorizeRecord(ctx,session?{...session,departmentIdsAtStart:s.departmentIdsAtCapture}:null,'tracking.view_screenshots');
+  await authorizeRecord(ctx,{...session,departmentIdsAtStart:s.departmentIdsAtCapture},'tracking.view_screenshots');
   return {s,session,interval};
 }
 export async function screenshotDetails(workspaceId,userId,screenshotId){

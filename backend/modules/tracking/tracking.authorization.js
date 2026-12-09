@@ -14,14 +14,15 @@ export const trackingProjectFields='_id workspaceId name visibility owner member
 // Respect the application's rollout mode. The existing Board access helper is
 // the authority for legacy visibility; V2 remains the authority in enforce
 // mode. Both paths use active WorkspaceMembership, never global User.role.
-export async function trackingContext(workspaceId,userId,{includeProjects=true,projectRecords=null,readOnly=false,batchReads=readOnly}={}) {
+export async function trackingContext(workspaceId,userId,{includeProjects=true,projectRecords=null,memberIds=null,readOnly=false,batchReads=readOnly}={}) {
   const [ctx,members,projects]=await Promise.all([
     buildContext(userId,workspaceId,{allowLegacy:process.env.AUTHZ_V2!=='enforce',includeRecords:true,batchReads}),
-    readOnly?WorkspaceMembership.find({workspace:workspaceId,status:'active',kind:{$ne:'guest'}}).lean():null,
-    readOnly&&includeProjects?Board.find({workspaceId,isDeleted:{$ne:true}}).select(trackingProjectFields).lean():null
+    readOnly?WorkspaceMembership.find({workspace:workspaceId,status:'active',kind:{$ne:'guest'},
+      ...(memberIds && {user:{$in:memberIds}})}).lean():null,
+    readOnly&&includeProjects&&!projectRecords?Board.find({workspaceId,isDeleted:{$ne:true}}).select(trackingProjectFields).lean():null
   ]);
   if(members)ctx.trackingMembers=members;
-  if(projects)ctx.trackingProjectRecords=projects;
+  if(projects||readOnly&&projectRecords)ctx.trackingProjectRecords=projectRecords||projects;
   const readPermissions=['project.view','tracking.view_reports','tracking.view_screenshots'];
   const assignmentsRequired=!readOnly||ctx.restriction?.type==='assigned_only'||readPermissions.some(permission=>[...(ctx.grants[permission]||[]),...(ctx.denies[permission]||[])].some(record=>record.scope==='assigned'));
   if(includeProjects&&(assignmentsRequired||process.env.AUTHZ_V2==='enforce'&&(projectRecords||projects||[]).some(project=>project.visibility==='private')))await loadAssignments(ctx);

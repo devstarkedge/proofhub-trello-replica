@@ -8,7 +8,7 @@ import {effectiveAttendanceSession} from '../attendance/attendanceRegularization
 import {readWorkBreak,workBreakWindowsInRange,officeTimeMilliseconds} from '../attendance/attendanceWorkBreak.js';
 import {WorkSession,TrackingScreenshot,ActivityInterval} from './tracking.models.js';
 import { legacyHardCutoff } from '../attendance/attendanceActivity.service.js';
-import {contextFor,policyFor,fail,objectId,authorizeRecord} from './tracking.service.js';
+import {contextFor,contextForTrackingRecords,policyFor,fail,objectId,authorizeRecord} from './tracking.service.js';
 import {can} from './tracking.authorization.js';
 import {readVisibilityScope} from './tracking.visibility.js';
 import {dashboardReadPipeline,readDashboardGroups} from './tracking.dashboardRead.js';
@@ -72,9 +72,11 @@ export async function readTrackingReportPreviews(workspaceId,viewerId,query){
   const ids=String(query.sessionIds||'').split(',').filter(Boolean);
   if(!ids.length||ids.length>20)fail('Choose between 1 and 20 work sessions');
   ids.forEach(objectId);segmentFilter(query);
-  const [ctx,sessions]=await Promise.all([contextFor(workspaceId,viewerId,{readOnly:true}),WorkSession.find({workspaceId,_id:{$in:ids}}).select('_id workspaceId user segments departmentIdsAtStart revision').lean()]);
+  const sessions=await WorkSession.find({workspaceId,_id:{$in:ids}}).select('_id workspaceId user segments departmentIdsAtStart revision').lean();
+  if(sessions.length!==new Set(ids).size)fail('Record not found',404);
+  const ctx=await contextForTrackingRecords(workspaceId,viewerId,sessions);
   const scope=await readVisibilityScope(ctx);await scope.markMixed(sessions);
-  if(sessions.length!==new Set(ids).size||sessions.some(session=>!scope.canRecord(session)))fail('Record not found',404);
+  if(sessions.some(session=>!scope.canRecord(session)))fail('Record not found',404);
   return cachedTrackingRead({workspaceId,viewerId,kind:'previews',query:{...query,revisions:sessions.map(s=>[id(s),s.revision])},access:trackingAccessFingerprint(ctx,scope),ttlMs:90000},async()=>{
   const selected=sessions.map(session=>({...session,segments:session.segments.filter(segment=>matchesSegment(segment,query))}));
   const previews=await readReportPreviews(workspaceId,selected,ctx,scope,query,new Date());

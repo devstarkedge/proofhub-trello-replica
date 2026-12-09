@@ -43,3 +43,38 @@ export function trackingReportOptions(scope,filterKey,team,fromDate,toDate,userI
     staleTime:15000,gcTime:5*60*1000,retry:false
   };
 }
+
+export function trackingReportPreviewOptions(reportKey, pages, getPreviews) {
+  const [namespace, scope, , filterKey, ...view] = reportKey;
+  const seen = new Set();
+  const filters = JSON.parse(filterKey);
+  return (pages || []).flatMap(page => {
+    const ids = [];
+    for (const session of page.sessions) {
+      if (session.previewsLoaded !== false || seen.has(session._id)) continue;
+      seen.add(session._id);
+      ids.push(session._id);
+    }
+    // Each page retains its own entries when the next page is appended.
+    const queries = [];
+    for (let offset = 0; offset < ids.length; offset += 20) {
+      const batch = ids.slice(offset, offset + 20);
+      queries.push({
+        queryKey: [namespace, scope, 'report-previews', filterKey, ...view, batch],
+        queryFn: ({ signal }) => getPreviews({ ...filters, sessionIds: batch.join(',') }, signal),
+        staleTime: 15000, gcTime: 5 * 60 * 1000, retry: false,
+      });
+    }
+    return queries;
+  });
+}
+
+export function invalidateTrackingReportPreviews(client, scope, sessionIds) {
+  return client.invalidateQueries({
+    queryKey: ['tracking-private', scope, 'report-previews'],
+    predicate: sessionIds ? query => {
+      const batch = query.queryKey.at(-1);
+      return Array.isArray(batch) && batch.some(id => sessionIds.has(String(id)));
+    } : undefined,
+  }, { cancelRefetch: false });
+}

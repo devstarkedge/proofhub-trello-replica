@@ -23,7 +23,19 @@ export function retainSessionSynchronization(scope,workspaceId,authorizationKey)
     if(/^(board|project)[-:]/.test(type)){tracking.invalidate();clearTimeout(workRefreshTimer);workRefreshTimer=setTimeout(()=>{if(current())tracking.reload();},100);return;}
     if(payload.userId&&String(payload.userId)!==userId)return;
     if(!/^(tracking:|attendance:|leave:)/.test(type))return;
-    const known=tracking.getSnapshot().state?.session;
+    const state=tracking.getSnapshot().state;
+    if(type==='tracking:screenshot-updated'){
+      if(!current())return;
+      invalidateCheckoutPreviews(scope);
+      // A recovered capture can also clear a device warning on the tracking screen.
+      if(payload.status==='READY'&&state?.devices?.some(device=>device.screenshotIssue)){
+        tracking.invalidate();
+        clearTimeout(workRefreshTimer);
+        workRefreshTimer=setTimeout(()=>{if(current())tracking.reload();},100);
+      }
+      return;
+    }
+    const known=state?.session;
     if(type==='tracking:changed'&&known&&String(payload.sessionId)===String(known._id)&&Number.isInteger(payload.revision)&&payload.revision<=known.revision)return;
     invalidate();
   };
