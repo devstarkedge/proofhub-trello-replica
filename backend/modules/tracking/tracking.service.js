@@ -10,7 +10,7 @@ import WorkspaceMembership from '../../models/WorkspaceMembership.js';
 import AttendanceSession from '../attendance/attendanceSession.model.js';
 import { legacyHardCutoff } from '../attendance/attendanceActivity.service.js';
 import { id } from '../../authz/engine.js';
-import { can, trackingContext, withTrackingProjects } from './tracking.authorization.js';
+import { can, trackingContext, trackingProjectFields, withTrackingProjects } from './tracking.authorization.js';
 import { getActiveWorkspaceId, run } from '../workspaces/workspaceContext.js';
 import { emitToUser } from '../../realtime/emitters.js';
 import { TrackingPolicy, WorkSession, TrackingDevice, TrackingCaptureLease, TaskAssignmentEvent, ActivityInterval,TrackingAgenda } from './tracking.models.js';
@@ -196,6 +196,16 @@ export async function finalizeAttendanceWork(attendance, dbSession = null, sched
   await TrackingCaptureLease.updateMany({workspaceId:attendance.workspaceId,user:attendance.user,session:{$in:ids},endedAt:{$gt:at}},{$set:{endedAt:at}},{session:dbSession});
   return saved;
 }
+async function loadHeartbeatProjectAccess(ctx, session) {
+  // Assignment events can only link segments on the same project, so these
+  // IDs also cover every project checked after reconciliation changes a segment.
+  const projectIds = [...new Set(session.segments.map(segment => id(segment.project)).filter(Boolean))];
+  const projects = projectIds.length ? await Board.find({
+    workspaceId: session.workspaceId, _id: { $in: projectIds }, isDeleted: { $ne: true }
+  }).select(trackingProjectFields).lean() : [];
+  return { ctx: await withTrackingProjects(ctx, projects), projects: new Map(projects.map(project => [id(project._id), project])) };
+}
+
 export async function reconcileSession(sessionId,prepared=null) {
   for (let attempt = 0; attempt < 5; attempt++) {
     // A projected read is not safe to write back: an omitted audit is not an
@@ -206,6 +216,12 @@ export async function reconcileSession(sessionId,prepared=null) {
     session.segments = session.segments || [];
     session.pauses = session.pauses || [];
     session.audit = session.audit || [];
+    let heartbeatAccess;
+    const ownerAccess = async () => {
+      // Discard the prepared actor and project snapshot on a revision retry.
+      if (cached?.heartbeatContext) return heartbeatAccess ??= loadHeartbeatProjectAccess(cached.heartbeatContext, session);
+      return { ctx: cached?.ownerContext || await contextFor(session.workspaceId, session.user), projects: cached?.projects };
+    };
     const attendance = cached?.attendance!==undefined?cached.attendance:await AttendanceSession.findById(session.attendanceSession).lean();
     let changed = false;
     if (session.status !== 'CLOSED') {
@@ -235,8 +251,8 @@ export async function reconcileSession(sessionId,prepared=null) {
       if (JSON.stringify(linked) === before) continue;
       // Permission is resolved fresh, never inferred from the outbox alone.
       if (event.type === 'ASSIGNED') {
-        const ctx = cached?.ownerContext||await contextFor(session.workspaceId, session.user);
-        const project = cached?.projects?cached.projects.get(id(event.project)):await Board.findById(event.project).lean();
+        const { ctx, projects } = await ownerAccess();
+        const project = projects ? projects.get(id(event.project)) : await Board.findById(event.project).lean();
         if (!project || !can(ctx, 'task.view', { ...task, project, taskResource: task }) || !can(ctx, 'time.log', { ...task, project, taskResource: task })) continue;
       }
       session.segments = linked;
@@ -253,7 +269,8 @@ export async function reconcileSession(sessionId,prepared=null) {
       const open = session.segments.find(s => !s.endedAt), policy = cached?.policy||await policyFor(session.workspaceId);
       let permitted = false;
       try {
-        const ctx = cached?.ownerContext||await contextFor(session.workspaceId, session.user), project = open?.project ? cached?.projects?cached.projects.get(id(open.project)):await Board.findById(open.project).lean() : null;
+        const { ctx, projects } = await ownerAccess();
+        const project = open?.project ? (projects ? projects.get(id(open.project)) : await Board.findById(open.project).lean()) : null;
         const task = open?.kind === 'TASK' ? tasks.find(t => id(t._id) === id(open.task)) : null;
         permitted = policy.enabled && can(ctx, 'tracking.log', { workspaceId: session.workspaceId, user: session.user }) && (open?.agenda || project && can(ctx, 'project.view', project))
           && (open.kind !== 'TASK' || task && !task.isArchived && id(task.board) === id(open.project) && (task.assignees||[]).some(u => id(u) === id(session.user)) && can(ctx, 'time.log', { ...task, project, taskResource: task }));

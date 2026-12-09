@@ -39,7 +39,12 @@ export const rateLimiter = (options = {}) => {
       const timeoutMs = allowReadFallback ? config.redis.rateLimitTimeoutMs : config.redis.commandTimeoutMs;
       const startedAt = performance.now();
       try {
-        const operation = getReadyConnection().eval(INCREMENT_WINDOW, 1, key, windowMs);
+        const connection = getReadyConnection();
+        // ioredis sends the script once per socket and reloads it on NOSCRIPT.
+        if (!connection.incrementRateLimitWindow) {
+          connection.defineCommand('incrementRateLimitWindow', { numberOfKeys: 1, lua: INCREMENT_WINDOW });
+        }
+        const operation = connection.incrementRateLimitWindow(key, windowMs);
         [count, remaining] = await (allowReadFallback ? withTimeout(operation, timeoutMs, 'Redis rate limiter') : operation);
         req.recordRedisRateLimit?.(performance.now() - startedAt, true);
       } catch (error) {

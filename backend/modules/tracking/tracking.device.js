@@ -115,11 +115,11 @@ async function heartbeatUnlocked({ workspaceId, userId, deviceId, sessionId, sta
   }
   const workBreak = session && session.status !== 'CLOSED' ? await readWorkBreak(workspaceId, session.startedAt) : null;
   if (session) {
-    // Agenda-only work needs no project directory or assignment scan. Reuse
-    // this request's freshly authorized actor rather than rebuilding the full
-    // workspace context a second time on every 15-second heartbeat.
+    // Agenda-only work needs no project or assignment scan. Project work uses
+    // the same fresh actor with access resolved for the session's projects.
     const agendaOnly=session.segments?.every(segment=>segment.agenda&&!segment.task&&!segment.candidateTask);
-    session = await reconcileSession(session._id,{session,attendance,policy,workBreak,...(agendaOnly?{ownerContext:ctx}:{})});
+    session = await reconcileSession(session._id,{session,attendance,policy,workBreak,
+      ...(agendaOnly?{ownerContext:ctx}:{heartbeatContext:ctx})});
   }
   const scheduledBreak = workBreakState(workBreak, now);
   const breakActive = scheduledBreak && +scheduledBreak.startsAt <= +now;
