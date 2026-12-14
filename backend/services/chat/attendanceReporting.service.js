@@ -327,20 +327,37 @@ export async function reconcileReportingHistoryReports(workspaceId) {
 // Reconcile the original checkout message rather than emit a second daily
 // event when approved leave, attribution, or pending evidence is finalized.
 // Original employee and department snapshots remain fixed.
+const checkoutDayKey = ({ user, workDateKey }) => `${user}:${workDateKey}`;
+
 export async function reconcileCheckoutReports(workspaceId) {
   const state = await ReportingDirectoryState.findOne({ workspaceId }).select('checkoutCursor').lean();
   const events = await AttendanceEvent.find({ workspaceId, kind: 'CHAT_REPORT', 'reportPayload.eventType': 'attendance.checked_out',
     ...(state?.checkoutCursor ? { _id: { $gt: state.checkoutCursor } } : {}),
     processedAt: { $ne: null }, createdAt: { $gte: new Date(Date.now() - 30 * 86400000) } }).sort({ _id: 1 }).limit(100).lean();
+  const filtersByDay = new Map();
+  for (const { user, workDateKey } of events) {
+    if (user && workDateKey) filtersByDay.set(checkoutDayKey({ user, workDateKey }), { user, workDateKey });
+  }
+  const days = filtersByDay.size ? await AttendanceDay.find({ workspaceId, $or: [...filtersByDay.values()] })
+    .select('user workDateKey presenceState leaveState exceptionFlags').lean() : [];
+  const daysByKey = new Map(days.map(day => [checkoutDayKey(day), day]));
+  const attendanceRows = days.length ? await AttendanceSession.find({ workspaceId,
+    $or: days.map(({ user, workDateKey }) => ({ user, workDateKey })),
+  }).select('user workDateKey reportingDepartmentId checkInAt checkOutAt').lean() : [];
+  const attendanceByDay = new Map(days.map(day => [checkoutDayKey(day), []]));
+  for (const row of attendanceRows) attendanceByDay.get(checkoutDayKey(row)).push(row);
+
   for (const event of events) {
+    const key = checkoutDayKey(event);
+    const day = daysByKey.get(key);
+    if (!day) continue;
     const original = event.reportPayload;
     const reportingDepartmentId = original.routingVersion === 1 ? original.departments?.[0]?.id : null;
-    const attendance = await AttendanceSession.find({ workspaceId, user: event.user, workDateKey: event.workDateKey,
-      ...(reportingDepartmentId && { reportingDepartmentId }) }).lean();
+    const rows = attendanceByDay.get(key);
+    const departmentKey = reportingDepartmentId ? String(reportingDepartmentId).toLowerCase() : null;
+    const attendance = departmentKey ? rows.filter(row => row.reportingDepartmentId?.toString() === departmentKey) : rows;
     const work = await reportingWorkSessions(workspaceId, event.user, event.workDateKey, null,
       reportingDepartmentId ? attendance.map(row => row._id) : null);
-    const day = await AttendanceDay.findOne({ workspaceId, user: event.user, workDateKey: event.workDateKey }).lean();
-    if (!day) continue;
     const pending = await TrackingScreenshot.countDocuments({ workspaceId, user: event.user, session: { $in: work.map(w => w._id) }, status: 'PENDING' });
     const outcome = { ...original.outcome, presenceState: day.presenceState, leaveState: day.leaveState,
       provisional: (day.exceptionFlags || []).includes('LEAVE_COVERAGE_UNRESOLVED') };
@@ -355,7 +372,10 @@ export async function reconcileCheckoutReports(workspaceId) {
       reportPayload: next, processedAt: null, availableAt: new Date(), claimedUntil: new Date(0),
     } });
   }
-  await ReportingDirectoryState.updateOne({ workspaceId }, { $set: { checkoutCursor: events.length === 100 ? events.at(-1)._id : null } });
+  const checkoutCursor = events.length === 100 ? events.at(-1)._id : null;
+  if (String(checkoutCursor) !== String(state?.checkoutCursor ?? null)) {
+    await ReportingDirectoryState.updateOne({ workspaceId }, { $set: { checkoutCursor } });
+  }
 }
 
 // Hooks only persist invalidation and request an early drain. The persisted

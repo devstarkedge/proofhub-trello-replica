@@ -83,23 +83,40 @@ export async function signedUpload(s) {
   const url=await getSignedUrl(client,command,{expiresIn:config.expiresIn,unhoistableHeaders:new Set(Object.keys(headers).map(h=>h.toLowerCase())),signableHeaders:new Set(['content-type','content-length','content-md5','if-none-match'])});
   return {url,method:'PUT',headers,expiresIn:config.expiresIn,maxBytes:s.bytes};
 }
-export async function readPrivateScreenshot(s) {
-  assertR2(s);const {client,config}=privateStorage();
-  return storageIO(async()=>{
-  const object=await client.send(new GetObjectCommand({Bucket:config.bucket,Key:s.storageKey}),{abortSignal:AbortSignal.timeout(20000)});
-  const chunks=[];let length=0;
-  for await(const chunk of object.Body){length+=chunk.length;if(length>s.bytes||length>Math.max(SCREENSHOT_MAX_BYTES,15*1024*1024)){object.Body.destroy?.();throw failure('Screenshot object exceeds authorized size',409);}chunks.push(chunk);}
-  const bytes=Buffer.concat(chunks);
-  if(bytes.length!==s.bytes||object.ContentType!=='image/webp'||createHash('sha256').update(bytes).digest('hex')!==s.checksum)throw failure('Screenshot content failed integrity verification',409);
-  return bytes;
+export async function readPrivateScreenshot(s, { verifyUploadMetadata = false } = {}) {
+  assertR2(s);
+  const {client,config}=privateStorage();
+  return storageIO(async () => {
+    const object = await client.send(new GetObjectCommand({Bucket:config.bucket,Key:s.storageKey}), {
+      abortSignal:AbortSignal.timeout(20000),
+    });
+    if (verifyUploadMetadata && (object.ContentLength !== s.bytes || object.ContentType !== 'image/webp'
+      || Object.entries(identity(s)).some(([key, value]) => object.Metadata?.[key] !== value))) {
+      object.Body?.destroy?.();
+      throw failure('Uploaded R2 screenshot metadata does not match', 409);
+    }
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of object.Body) {
+      length += chunk.length;
+      if (length > s.bytes || length > Math.max(SCREENSHOT_MAX_BYTES, 15*1024*1024)) {
+        object.Body.destroy?.();
+        throw failure('Screenshot object exceeds authorized size', 409);
+      }
+      chunks.push(chunk);
+    }
+    const bytes = Buffer.concat(chunks);
+    if (bytes.length !== s.bytes || object.ContentType !== 'image/webp'
+      || createHash('sha256').update(bytes).digest('hex') !== s.checksum) {
+      throw failure('Screenshot content failed integrity verification', 409);
+    }
+    return bytes;
   });
 }
 export async function verifyPrivateUpload(s,{withBytes=false}={}) {
-  assertR2(s);const {client,config}=privateStorage();
+  assertR2(s);
   if(s.bytes>Math.max(SCREENSHOT_MAX_BYTES,15*1024*1024))throw failure('Screenshot exceeds the operational verification limit',413);
-  const object=await send(client,new HeadObjectCommand({Bucket:config.bucket,Key:s.storageKey}));
-  if(object.ContentLength!==s.bytes||object.ContentType!=='image/webp'||Object.entries(identity(s)).some(([k,v])=>object.Metadata?.[k]!==v))throw failure('Uploaded R2 screenshot metadata does not match',409);
-  const bytes=await readPrivateScreenshot(s);
+  const bytes=await readPrivateScreenshot(s,{verifyUploadMetadata:true});
   const image=await sharp(bytes,{limitInputPixels:16000*16000}).metadata();
   if(image.format!=='webp'||image.width!==s.width||image.height!==s.height)throw failure('Uploaded image is not the expected WebP',409);
   // Metadata parsing alone accepts some truncated/corrupt pixel streams.
