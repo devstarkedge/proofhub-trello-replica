@@ -12,6 +12,8 @@ jobs:
     env:
       VITE_BACKEND_URL: http://localhost:5000
       VITE_BACKEND_PRODUCTION: https://example.invalid
+      VITE_CHATAPP_URL: http://localhost:5174
+      VITE_CHATAPP_PRODUCTION: https://chat.example.invalid
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
