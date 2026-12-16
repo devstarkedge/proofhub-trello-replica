@@ -12,7 +12,14 @@ export function startHubSpotWorker() {
   return worker;
 }
 export const getHubSpotWorker = () => worker;
+const DISPATCH_INTERVAL_MS = 60000;
 export async function recoverHubSpotWork() {
-  await hubspotQueue.add('dispatch', {}, { jobId: 'hubspot-dispatch', repeat: { every: 5000 }, attempts: 1, removeOnComplete: true, removeOnFail: true });
+  const schedules = await hubspotQueue.getRepeatableJobs();
+  for (const schedule of schedules) {
+    if (schedule.name === 'dispatch' && Number(schedule.every) !== DISPATCH_INTERVAL_MS) {
+      await hubspotQueue.removeRepeatableByKey(schedule.key);
+    }
+  }
+  await hubspotQueue.add('dispatch', {}, { jobId: 'hubspot-dispatch', repeat: { every: DISPATCH_INTERVAL_MS }, attempts: 1, removeOnComplete: true, removeOnFail: true });
   await dispatchHubSpotWork();
 }

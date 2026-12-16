@@ -294,8 +294,10 @@ export default function TimeTrackingPage() {
   const query = useInfiniteQuery({
     queryKey: ['tracking-private', scope, 'dashboard', debounced],
     initialPageParam: null,
-    queryFn: ({ pageParam, signal }) =>
-      getTrackingDashboard({ ...debounced, summaryOnly: false, deferTotals: true, cursor: pageParam || undefined }, signal),
+    // A brief observer remount can reuse the first-page read under its scoped
+    // query key. Cursor pagination still cancels when its observer is removed.
+    queryFn: context => getTrackingDashboard({ ...debounced, summaryOnly: false, deferTotals: true,
+      cursor: context.pageParam || undefined }, context.pageParam ? context.signal : undefined),
     getNextPageParam: last => last.nextCursor || undefined,
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === scope ? previous : undefined,
     staleTime: 30000,
@@ -305,6 +307,7 @@ export default function TimeTrackingPage() {
 
   useEffect(() => {
     let timer;
+    let missedPoll = false;
     const refresh = e => {
       if (e && !/^(tracking:|attendance:|card|task|board|assigned|authz|access)/.test(e.detail?.type || '')) return;
       clearTimeout(timer);
@@ -313,13 +316,23 @@ export default function TimeTrackingPage() {
       }, 750);
     };
     window.addEventListener('flowtask:realtime', refresh);
-    const poll = setInterval(() => refresh(), 60000);
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') refresh();
+      else missedPoll = true;
+    }, 60000);
+    const onVisibility = () => {
+      if (!missedPoll || document.visibilityState !== 'visible') return;
+      missedPoll = false;
+      refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       clearTimeout(timer);
       clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('flowtask:realtime', refresh);
     };
-  }, [scope, debounced, client]);
+  }, [scope, client]);
 
   const data = useMemo(() => {
     if (!query.data) return null;
@@ -335,7 +348,7 @@ export default function TimeTrackingPage() {
 
   const readError=value=>value?.code==='ECONNABORTED'?'Tracking data took too long to load. Narrow the date range or retry.':errorMessage(value);
   const error = query.error ? readError(query.error) : '';
-  const overview=useQuery({queryKey:['tracking-private',scope,'dashboard-overview',debounced],queryFn:({signal})=>getTrackingDashboard({...debounced,totalsOnly:true},signal),staleTime:30000,gcTime:60000,retry:false});
+  const overview=useQuery({queryKey:['tracking-private',scope,'dashboard-overview',debounced],queryFn:()=>getTrackingDashboard({...debounced,totalsOnly:true}),staleTime:30000,gcTime:60000,retry:false});
 
   useEffect(() => {
     setSelected(null);

@@ -144,7 +144,16 @@ export async function syncReportingDirectory(workspaceId, settings, state) {
   // source records are unchanged, so the receiver cannot dedupe a revocation.
   const accessClock = reportingAccessClock([members, roles, overrides, legacyOverrides], now);
   const hash = crypto.createHash('sha256').update(JSON.stringify([4, workspace, departments, members, users, roles, overrides, legacyOverrides, accessClock.expired])).digest('hex');
-  const reconcile = !state.syncedAt || Date.now() - +new Date(state.syncedAt) >= 300000;
+  const lastSyncedMs = state.syncedAt ? +new Date(state.syncedAt) : 0;
+  const fullReconcileDue = !lastSyncedMs || now - lastSyncedMs >= 30 * 60000;
+  if (!state.dirty && state.fingerprint === hash && !fullReconcileDue) {
+    await ReportingDirectoryState.updateOne(
+      { workspaceId, leaseToken: state.leaseToken },
+      { $set: { nextDirectoryCheckAt: accessClock.nextCheckAt } }
+    );
+    return;
+  }
+  const reconcile = !state.syncedAt || now - lastSyncedMs >= 300000;
   state = await ReportingDirectoryState.findOneAndUpdate({ workspaceId, leaseToken: state.leaseToken }, { $inc: { revision: 1 } }, { new: true }).lean();
   if (!state) throw new Error('Reporting directory lease expired');
   const send = async data => {
@@ -298,9 +307,18 @@ async function drainAttendanceOutbox(workspaceId, settings, token, limit, priori
       await AttendanceEvent.updateOne(lease, { $set: { processedAt: new Date(), claimedUntil: new Date(0), lastError: '' } });
     } catch (error) {
       blocked.push(event.attendanceSession);
-      if (error.response?.status === 403) await ReportingDirectoryState.updateOne({ workspaceId, leaseToken: token }, { $set: { dirty: true } });
+      const isForbidden = error.response?.status === 403;
+      if (isForbidden) {
+        // Cooldown prevents a persistently unmapped employee's 403 retries from
+        // triggering a full workspace directory rebuild every 5 minutes.
+        const dirtyFilter = event.attempts <= 3
+          ? { workspaceId, leaseToken: token }
+          : { workspaceId, leaseToken: token, $or: [{ syncedAt: null }, { syncedAt: { $lte: new Date(Date.now() - 30 * 60000) } }] };
+        await ReportingDirectoryState.updateOne(dirtyFilter, { $set: { dirty: true } });
+      }
+      const retryDelayMs = Math.min(300000, 1000 * 2 ** Math.min(event.attempts, 9));
       await AttendanceEvent.updateOne(lease, { $set: { claimedUntil: new Date(0), lastError: `ChatApp reporting delivery failed (${error.response?.status || error.code || 'network'})`,
-        availableAt: new Date(Date.now() + Math.min(300000, 1000 * 2 ** Math.min(event.attempts, 9))) } });
+        availableAt: new Date(Date.now() + retryDelayMs) } });
       logger.warn('Attendance report retained for retry', { eventId: event.key, attempts: event.attempts, status: error.response?.status });
       if (isWorkspaceMappingUnavailable(error)) throw error;
     }

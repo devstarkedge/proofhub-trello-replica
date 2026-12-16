@@ -10,8 +10,10 @@ import { removeLegacyScreenshot } from './tracking.legacyStorage.js';
 import { finishDisable } from './tracking.settings.js';
 import { sendTrackingReminders } from './tracking.reminders.js';
 
-// Operational maintenance interval (sessions and reminders): 15 seconds
-const OPERATIONAL_INTERVAL_MS = 15000;
+// Operational maintenance safety-net interval (sessions and reminders): 30 seconds
+const OPERATIONAL_INTERVAL_MS = 30000;
+// Reporting outbox safety-net interval: 60 seconds (live transitions already drain immediately)
+const REPORTING_INTERVAL_MS = 60000;
 
 // Screenshot retention cleanup interval (Cloudflare R2 deletion + interval purge):
 // Configurable via SCREENSHOT_EXPIRY_CHECK_WORKER in .env (default: 12 hours)
@@ -169,7 +171,7 @@ export function startTrackingMaintenance() {
         }
       } catch (error) { console.error('[Reporting] maintenance:', error.message); }
       finally { reportingRunning = false; }
-    }, OPERATIONAL_INTERVAL_MS);
+    }, REPORTING_INTERVAL_MS);
     reportingTimer.unref();
   }
   if (!operationalTimer) {

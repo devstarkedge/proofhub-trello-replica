@@ -6,10 +6,14 @@ export default function TaskLiveTimeSummary({taskId}){
   const {currentWorkspace}=useContext(WorkspaceContext)||{};
   const workspaceId=currentWorkspace?._id;
   const [data,setData]=useState(null);
-  useEffect(()=>{let active=true;const refresh=()=>getTaskTrackedTime(taskId).then(next=>{if(active)setData(next);}).catch(()=>{if(active)setData(null);});
+  useEffect(()=>{let active=true;
+    const refresh=()=>{if(document.visibilityState==='hidden')return;getTaskTrackedTime(taskId).then(next=>{if(active)setData(next);}).catch(()=>{if(active)setData(null);});};
     refresh();const timer=setInterval(refresh,15000);
-    const onEvent=event=>{if(event.detail?.type==='tracking:changed')refresh();};window.addEventListener('flowtask:realtime',onEvent);
-    return()=>{active=false;clearInterval(timer);window.removeEventListener('flowtask:realtime',onEvent);};
+    const onVisibility=()=>{if(document.visibilityState==='visible')refresh();};
+    const onEvent=event=>{if(event.detail?.type==='tracking:changed')refresh();};
+    document.addEventListener('visibilitychange',onVisibility);
+    window.addEventListener('flowtask:realtime',onEvent);
+    return()=>{active=false;clearInterval(timer);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('flowtask:realtime',onEvent);};
   },[taskId,workspaceId]);
   if(!data||String(data.workspaceId)!==String(workspaceId))return null;
   return <div className="mb-3 rounded-xl border p-3 text-sm" style={{backgroundColor:'var(--color-card-bg)',borderColor:'var(--color-border-default)',color:'var(--color-text-primary)'}}>

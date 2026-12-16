@@ -1,5 +1,5 @@
-// Isolated production-path verification. Requires an installed Docker daemon
-// and a locally available redis image. Never uses the application's REDIS_URL.
+// Isolated Redis-runtime verification against the Render free Valkey limits.
+// The script owns the disposable container and never uses the application's REDIS_URL.
 import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -37,18 +37,19 @@ async function socketPeer() {
 async function audit() {
   const name = `flowtask-redis-audit-${randomUUID().slice(0, 8)}`;
   const marker = randomUUID();
-  let owned = false, peer, io, socket, queue, worker, shutdownQueues, closeRealtimeCluster, closeSharedConnection;
+  let owned = false, peer, io, socket, queue, worker, shutdownQueues, closeRealtimeCluster, closeSharedConnection, stopRecovery;
   try {
     const portProbe = createServer();
     await new Promise(resolve => portProbe.listen(0, '127.0.0.1', resolve));
     const port = portProbe.address().port;
     await new Promise(resolve => portProbe.close(resolve));
     docker('run', '--detach', '--name', name, '--label', `flowtask.audit=${marker}`, '--publish', `127.0.0.1:${port}:6379`,
-      '--memory', '192m', 'redis:latest', 'redis-server', '--appendonly', 'yes', '--maxmemory', '96mb', '--maxmemory-policy', 'noeviction');
+      '--tmpfs', '/data', 'valkey/valkey:8.1.10', 'valkey-server', '--bind', '0.0.0.0',
+      '--appendonly', 'no', '--save', '', '--maxmemory', '25mb', '--maxclients', '50', '--maxmemory-policy', 'noeviction');
     owned = true;
-    await eventually(() => assert.equal(docker('exec', name, 'redis-cli', 'PING'), 'PONG'));
+    await eventually(() => assert.equal(docker('exec', name, 'valkey-cli', 'PING'), 'PONG'));
     Object.assign(process.env, {
-      NODE_ENV: 'production', REDIS_URL: `redis://127.0.0.1:${port}`,
+      NODE_ENV: 'development', REDIS_DEV_ENABLED: 'true', REDIS_URL: `redis://127.0.0.1:${port}`, REDIS_QUEUE_PREFIX: 'bull',
       REDIS_CONNECT_TIMEOUT_MS: '5000', REDIS_COMMAND_TIMEOUT_MS: '1500', REDIS_SHUTDOWN_TIMEOUT_MS: '1000',
       MONGO_URI: 'mongodb://127.0.0.1:1/unused-audit-db', JWT_SECRET: 'isolated-redis-verification-secret',
       CLOUDINARY_CLOUD_NAME: 'isolated-audit', CLOUDINARY_API_KEY: 'test-only', CLOUDINARY_API_SECRET: 'test-only',
@@ -60,10 +61,35 @@ async function audit() {
     ({ shutdownQueues } = await import('../queues/queueManager.js'));
     const client = await connection.connectRedis();
     assert.equal(client, connection.getSharedConnection()); assert.equal(client, connection.getWorkerConnection());
+    if (process.argv.includes('--measure-idle')) {
+      const { Worker } = await import('../queues/runtime.js');
+      const snapshot = async () => {
+        const info = await client.info();
+        const field = key => Number(info.match(new RegExp(`^${key}:(?:calls=)?(\\d+)`, 'm'))?.[1] || 0);
+        return { blockingReads: field('cmdstat_bzpopmin'), commands: field('total_commands_processed'),
+          inputBytes: field('total_net_input_bytes'), outputBytes: field('total_net_output_bytes') };
+      };
+      const sample = async drainDelay => {
+        const idleWorker = new Worker('flowtask.audit-idle', async () => {}, { drainDelay });
+        try {
+          await event(idleWorker, 'drained');
+          const before = await snapshot();
+          const started = performance.now();
+          await wait(31000);
+          const after = await snapshot();
+          return { durationMs: Math.round(performance.now() - started),
+            ...Object.fromEntries(Object.keys(before).map(key => [key, after[key] - before[key]])) };
+        } finally { await idleWorker.close(); }
+      };
+      const baseline = await sample(5);
+      const optimized = await sample(30);
+      console.log('REDIS_IDLE_COMPARISON ' + JSON.stringify({ baseline, optimized }));
+    }
     const starts = [
       ['email', 'Email'], ['notification', 'Notification'], ['activity', 'Activity'], ['announcement', 'Announcement'],
       ['cleanup', 'Cleanup'], ['recurringTask', 'RecurringTask'], ['salesAlert', 'SalesAlert'],
       ['chatWebhook', 'ChatWebhook'], ['slack', 'Slack'], ['leave', 'Leave'],
+      ['taskImport', 'TaskImport'], ['hubspot', 'HubSpot'],
     ];
     const workers = [];
     for (const [file, prefix] of starts) {
@@ -80,7 +106,7 @@ async function audit() {
     ({ closeRealtimeCluster } = cluster);
     await cluster.configureRealtimeCluster(io); await cluster.configureRealtimeCluster(io);
     const clients = () => client.client('LIST').then(value => value.trim().split('\n').filter(Boolean));
-    await eventually(async () => assert.equal((await clients()).length, 12));
+    await eventually(async () => assert.equal((await clients()).length, 14));
     const expectedConnections = (await clients()).length;
     console.log('Verified: connection count and idempotent worker startup');
 
@@ -122,7 +148,7 @@ async function audit() {
     await completed;
     const job = await queue.getJob('audit:custom-id');
     assert.equal(job.id, 'audit:custom-id'); assert.equal(job.returnvalue, 'A');
-    assert.equal((await clients()).length, 13);
+    assert.equal((await clients()).length, expectedConnections + 1);
     const { Queue: BullQueue } = await import('bullmq');
     const legacy = new BullQueue('flowtask.audit', { connection: client });
     try {
@@ -133,6 +159,46 @@ async function audit() {
     } finally { await legacy.close(); }
     console.log('Verified: production job execution and workspace context');
 
+    const { default: Redis } = await import('ioredis');
+    const temporaryClients = [];
+    function openTemporaryClient() {
+      const temporary = new Redis({ host: '127.0.0.1', port, lazyConnect: true, retryStrategy: null,
+        enableReadyCheck: false, connectTimeout: 2000, commandTimeout: 2000, maxRetriesPerRequest: 0 });
+      temporary.on('error', () => {});
+      temporaryClients.push(temporary);
+      return temporary;
+    }
+    try {
+      const existingConnections = (await clients()).length;
+      for (let i = existingConnections; i < 50; i++) {
+        const temporary = openTemporaryClient();
+        await temporary.connect();
+        assert.equal(await temporary.ping(), 'PONG');
+      }
+      assert.equal((await clients()).length, 50);
+      const rejected = openTemporaryClient();
+      await assert.rejects(async () => { await rejected.connect(); await rejected.ping(); },
+        /max number of clients|Connection is closed/i);
+    } finally { for (const temporary of temporaryClients) temporary.disconnect(); }
+    await eventually(async () => assert.equal((await clients()).length, expectedConnections + 1));
+    console.log('Verified: 50-connection limit and socket cleanup');
+
+    let memoryRejected = false;
+    try {
+      const payload = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < 32; i++) await client.set(`flowtask:audit:memory:${i}`, payload);
+    } catch (error) {
+      assert.match(error.message, /OOM/);
+      memoryRejected = true;
+    }
+    assert.equal(memoryRejected, true);
+    assert.equal(await client.ping(), 'PONG');
+    for (let i = 0; i < 32; i++) await client.del(`flowtask:audit:memory:${i}`);
+    console.log('Verified: noeviction rejects writes at the memory limit');
+
+    const { startScheduleRecovery } = await import('../queues/scheduleRecovery.js');
+    const recover = () => queue.add('restore-repeat', {}, { repeat: { every: 60000 }, jobId: 'repeat:audit-recovery' });
+    stopRecovery = await startScheduleRecovery(client, recover);
     docker('pause', name);
     assert.equal((await request(limitA, 'outage')).status, 503);
     await assert.rejects(queue.add('outage', { workspaceId: 'A' }, { jobId: 'audit:outage' }), /Job service is unavailable/);
@@ -140,9 +206,13 @@ async function audit() {
     await eventually(() => client.ping().then(value => assert.equal(value, 'PONG')));
     docker('restart', '--time', '1', name);
     await eventually(() => client.ping().then(value => assert.equal(value, 'PONG')));
+    assert.equal(await queue.getJob('audit:custom-id'), undefined);
+    await eventually(async () => assert.ok((await queue.getRepeatableJobs()).some(job => job.name === 'restore-repeat')));
     await queue.add('after-reconnect', { workspaceId: 'B' }, { jobId: 'audit:reconnected' });
     await eventually(async () => assert.equal((await queue.getJob('audit:reconnected'))?.returnvalue, 'B'));
     console.log('Verified: explicit outage failures and reconnect');
+    await stopRecovery();
+    stopRecovery = undefined;
     await worker.close(); await queue.close(); worker = null; queue = null;
 
     docker('pause', name);
@@ -150,16 +220,18 @@ async function audit() {
     await closeRealtimeCluster(); await shutdownQueues();
     assert.ok(Date.now() - shutdownAt < 10000);
     docker('unpause', name);
-    await eventually(() => assert.equal(docker('exec', name, 'redis-cli', 'CLIENT', 'LIST').split('\n').filter(Boolean).length, 1));
+    await eventually(() => assert.equal(docker('exec', name, 'valkey-cli', 'CLIENT', 'LIST').split('\n').filter(Boolean).length, 1));
     console.log('REDIS_AUDIT_RESULT ' + JSON.stringify({ expectedConnections, crossProcessSockets: true,
       sharedRateLimits: true, tenantIsolation: true, ttlExpiry: true, jobExecution: true,
-      repeatScheduleDeduplication: true, explicitOutageFailures: true, reconnect: true, shutdownDuringOutage: true }));
+      repeatScheduleDeduplication: true, explicitOutageFailures: true, reconnect: true, shutdownDuringOutage: true,
+      connectionLimit: true, memoryLimit: true, volatileRestartAndScheduleRecovery: true }));
   } catch (error) {
     console.error('Audit step failed:', error.stack);
     throw error;
   } finally {
     if (owned && docker('inspect', '--format', '{{.State.Paused}}', name) === 'true') docker('unpause', name);
     socket?.disconnect(); peer?.kill();
+    await stopRecovery?.();
     await closeSharedConnection?.();
     await Promise.race([worker?.close(true).catch(() => {}), wait(2000)]); await queue?.close().catch(() => {});
     await closeRealtimeCluster?.(); await shutdownQueues?.(); await closeSharedConnection?.();

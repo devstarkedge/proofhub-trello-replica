@@ -12,6 +12,7 @@ export async function startPendingPointWorkers() {
     void processCardMovementQueue().catch(error=>logger.error('Movement recovery failed',{message:error.message}));
     void processGeneratedReports().catch(error=>logger.error('Report recovery failed',{message:error.message}));
   };
-  if(!timer){tick();timer=setInterval(tick,5000);timer.unref();}
+  // Both queues trigger immediately on enqueue; this 30s sweep is a crash-recovery safety net.
+  if(!timer){tick();timer=setInterval(tick,30000);timer.unref();}
 }
 export function stopPendingPointWorkers(){clearInterval(timer);timer=null;}

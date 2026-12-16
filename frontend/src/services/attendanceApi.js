@@ -16,7 +16,7 @@ api.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
   if (token) config.headers.Authorization = `Bearer ${token}`;
   const workspaceId = localStorage.getItem('workspaceId');
-  if (workspaceId) config.headers['x-workspace-id'] = workspaceId;
+  if (workspaceId && !config.headers.has('x-workspace-id')) config.headers.set('x-workspace-id', workspaceId);
   config.flowtaskIdentity ||= sessionIdentity(localStorage);
   return config;
 },undefined,{synchronous:true});
@@ -125,7 +125,8 @@ export const getMyRegularizations = async () => (await api.get('/regularizations
 export const submitRegularization = async (payload) => (await api.post('/regularizations', payload)).data;
 export const cancelRegularization = async (requestId) => (await api.post(`/regularizations/${requestId}/cancel`)).data;
 export const getRegularizationTimeline = async (requestId) => (await api.get(`/regularizations/${requestId}/timeline`)).data;
-export const getRegularizationApprovalQueue = async () => (await api.get('/regularizations/approvals/queue')).data;
+export const getRegularizationApprovalQueue = async (workspaceId) =>
+  (await api.get('/regularizations/approvals/queue', { headers: { 'X-Workspace-Id': workspaceId } })).data;
 export const decideRegularizationApproval = async (approvalId, decision, comment) =>
   (await api.post(`/regularizations/approvals/${approvalId}/decide`, { decision, comment })).data;
 export const submitManualCorrection = async (payload) => (await api.post('/manual-correction', payload)).data;

@@ -113,6 +113,7 @@ const corsHandler = cors({
     }
   },
   credentials: true,
+  maxAge: 86400,
   exposedHeaders: ['ETag', 'X-Screenshot-Authorized-Until', 'X-Image-Width', 'X-Image-Height', 'X-Read-Cache', 'X-Read-Fresh-For', 'Server-Timing'],
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Idempotency-Key', 'x-offline-mutation-id', 'x-workspace-id', 'x-timezone', 'If-Match', 'If-None-Match', 'Cache-Control'],
@@ -167,6 +168,9 @@ app.use(startupGate);
 
 // All file uploads stream directly to Cloudinary (zero local disk storage)
 
+// ─── Compression ─────────────────────────────────────────────────────────────
+app.use(compression());
+
 // ─── Frontend Static Assets ───────────────────────────────────────────────────
 // Serve compiled frontend assets. Hashed filenames (/assets/*.js, /assets/*.css)
 // get a 1-year immutable cache. index: false defers index.html to the SPA fallback
@@ -179,7 +183,7 @@ app.use(
     etag: true,
     index: false,
     setHeaders(res, filePath) {
-      if (filePath.endsWith('.html')) {
+      if (filePath.endsWith('.html') || path.basename(filePath) === 'sw.js') {
         res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
@@ -187,9 +191,6 @@ app.use(
     },
   })
 );
-
-// ─── Compression ─────────────────────────────────────────────────────────────
-app.use(compression());
 
 // ─── Health Check ────────────────────────────────────────────────────────────
 app.get('/api/health', (req, res) => {
@@ -341,7 +342,7 @@ initializeHttpServer(server, config.port, async () => {
 
     // Start the selected job backend, including every periodic/recovered job.
     const queuesActive = await initQueues();
-    logger.info('Background execution ready', { mode: queuesActive ? 'production' : 'local' });
+    logger.info('Background execution ready', { mode: queuesActive ? 'redis' : 'local' });
 
     startAnalyticsReportScheduler();
     startTrackingMaintenance();

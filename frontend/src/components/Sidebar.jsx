@@ -55,7 +55,7 @@ const Sidebar = ({ isMobile = false, collapsed = false, onToggleCollapse, onClos
   // re-gates on canApproveJoinRequests and re-fetches on workspace switch,
   // so this always matches exactly what joinRequestsVisible above governs.
   const { pendingCount: joinRequestsPendingCount } = useJoinRequestsLive();
-  const { pendingCount: regularizationPendingCount } = useRegularizationApprovalLive();
+  const { pendingCount: regularizationPendingCount } = useRegularizationApprovalLive({ synchronize: true });
 
   // Sales/Finance visibility now comes from useAccessControl() above, which
   // already stays live via the shared socket-driven refresh — no per-module

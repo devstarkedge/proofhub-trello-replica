@@ -5,9 +5,10 @@ import useRegularizationApprovalStore from '../store/regularizationApprovalStore
 
 /**
  * Hook to keep pending regularization approval count live for Manager and Admin users.
- * Automatically loads on mount/workspace change and refreshes on socket events.
+ * The workspace sidebar owns synchronization. Other consumers subscribe to
+ * the same queue and can explicitly refresh it.
  */
-const useRegularizationApprovalLive = () => {
+const useRegularizationApprovalLive = ({ synchronize = false } = {}) => {
   const { user } = useContext(AuthContext);
   const { currentWorkspace } = useContext(WorkspaceContext);
   const workspaceId = currentWorkspace?._id || null;
@@ -17,6 +18,7 @@ const useRegularizationApprovalLive = () => {
   const isApproverRole = ['admin', 'manager', 'hr'].includes(role);
   const enabled = Boolean(user && workspaceId && isApproverRole);
 
+  const loadedWorkspaceId = useRegularizationApprovalStore((state) => state.workspaceId);
   const queue = useRegularizationApprovalStore((state) => state.queue);
   const pendingCount = useRegularizationApprovalStore((state) => state.pendingCount);
   const loading = useRegularizationApprovalStore((state) => state.loading);
@@ -32,12 +34,12 @@ const useRegularizationApprovalLive = () => {
   }, [enabled, workspaceId, load]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!synchronize || !enabled) return;
     load(workspaceId).catch(() => {});
-  }, [enabled, workspaceId, load]);
+  }, [synchronize, enabled, workspaceId, load]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!synchronize || !enabled) return;
 
     const handleEvent = () => {
       refresh();
@@ -52,12 +54,13 @@ const useRegularizationApprovalLive = () => {
       window.removeEventListener('socket-attendance-regularization-decided', handleEvent);
       window.removeEventListener('attendance-regularization-refresh', handleEvent);
     };
-  }, [enabled, refresh]);
+  }, [synchronize, enabled, refresh]);
 
+  const hasCurrentScope = enabled && loadedWorkspaceId === workspaceId;
   return {
-    queue: enabled ? queue : [],
-    pendingCount: enabled ? pendingCount : 0,
-    loading,
+    queue: hasCurrentScope ? queue : [],
+    pendingCount: hasCurrentScope ? pendingCount : 0,
+    loading: hasCurrentScope && loading,
     refresh,
     removeApproval,
     restoreApproval,

@@ -6,6 +6,21 @@ import { getActiveContext } from '../modules/workspaces/workspaceContext.js';
 // Resource caches share the Redis connection and one pair of lifecycle listeners.
 const connectionWatchers = new WeakMap();
 
+const STORE_IF_CURRENT = `
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if (redis.call('GET', KEYS[2]) or '0') ~= ARGV[2] then return 0 end
+redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[4])
+return 1`;
+
+export function storeReadCacheIfCurrent(client, epochKey, versionKey, payloadKey, versions, payload, ttlMs) {
+  // Use the same script for every read cache. ioredis handles NOSCRIPT after
+  // eviction or a server change, while warm writes send only the script hash.
+  if (!client.storeVersionedReadCache) {
+    client.defineCommand('storeVersionedReadCache', { numberOfKeys: 3, lua: STORE_IF_CURRENT });
+  }
+  return client.storeVersionedReadCache(epochKey, versionKey, payloadKey, versions[0], versions[1] || '0', payload, ttlMs);
+}
+
 export function createVersionedReadCache(group, { observations = new AsyncLocalStorage() } = {}) {
   const digest = value => createHash('sha256').update(JSON.stringify(value, (_key, item) =>
     item && Object.getPrototypeOf(item) === Object.prototype ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item)).digest('hex');
@@ -85,12 +100,6 @@ export function createVersionedReadCache(group, { observations = new AsyncLocalS
     } catch (error) { ready.state.ready = false; ready.state.retryAt = Date.now() + 5000; reportRedisError(group, error); }
   }
 
-  const storeIfCurrent = `
-  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-  if (redis.call('GET', KEYS[2]) or '0') ~= ARGV[2] then return 0 end
-  redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[4])
-  return 1`;
-
   async function read({ workspaceId, viewerId, kind, query, access, ttlMs = 30000 }, load) {
     if (!workspaceId) return load();
     const ready = getActiveContext()?.bypassBusinessReadCache ? null : readyClient();
@@ -146,8 +155,8 @@ export function createVersionedReadCache(group, { observations = new AsyncLocalS
           const remaining = Math.floor(validUntil - Date.now());
           // Keep large history pages and image content out of Redis entirely.
           if (remaining > 0 && Buffer.byteLength(serialized) <= 512 * 1024) {
-            const stored = await command(ready.client.eval(storeIfCurrent, 3, epochKey, versionKey(workspaceId), key,
-              versions[0], versions[1] || '0', `{"validUntil":${validUntil},"data":${serialized}}`, remaining));
+            const stored = await command(storeReadCacheIfCurrent(ready.client, epochKey, versionKey(workspaceId), key,
+              versions, `{"validUntil":${validUntil},"data":${serialized}}`, remaining));
             stats.stored += Number(stored === 1);
             if (stored !== 1) { count('superseded'); validUntil = 0; }
           } else if (Buffer.byteLength(serialized) > 512 * 1024) count('oversized');

@@ -189,9 +189,12 @@ async function heartbeatUnlocked({ workspaceId, userId, deviceId, sessionId, sta
   });}catch(error){if(error.code===11000)fail('Another desktop owns monitoring. Choose Use this desktop to switch.',409,'DEVICE_CONFLICT');throw error;}finally{await dbSession.endSession();}
   if(transferredFrom)try{emitToUser(userId,'tracking:device-updated',{deviceId:transferredFrom,displaced:true,replacementDeviceId:String(device._id)},workspaceId);}catch{/* polling recovers */}
   const cursor=includeEvidenceCursor===true&&session?await ActivityInterval.findOne({workspaceId,user:userId,session:session._id,device:device._id}).sort({endedAt:-1}).select('endedAt').lean():null;
+  const { noticeHistory: _noticeHistory, anchors: _anchors, ...deviceResponse } = saved || {};
+  const { versions: _versions, ...policyResponse } = policy || {};
+  const { operations: _operations, audit: _audit, ...sessionResponse } = session || {};
   return { serverNow: now, serverSentAt:new Date(), currentSessionResolved:resolveCurrentSession===true&&!takeover,
     ...(includeEvidenceCursor===true?{evidenceCursor:cursor?{sessionId:String(session._id),endedAt:cursor.endedAt}:null}:{}),
-    device: saved, policy, session, canCapture,activityAllowed:activityAllowed&&session?.status!=='CLOSED',canAutoResume,
+    device: deviceResponse, policy: policyResponse, session: session ? sessionResponse : null, canCapture,activityAllowed:activityAllowed&&session?.status!=='CLOSED',canAutoResume,
     scheduledActivityResumeAt, activityWatchUntil: canAutoResume || scheduledActivityResumeAt ? activityWatchDeadline : null, transferredFrom,
     noticeVersion:MONITORING_NOTICE_VERSION,uploadLimits:screenshotUploadLimits(),needsNotice:policy.enabled&&policy.monitoringEnabled&&!hasMonitoringNotice(device),
     reason: !policy.enabled ? 'Time Tracking disabled by workspace' : !policy.monitoringEnabled ? 'Monitoring disabled by workspace' : !session || session.status !== 'RUNNING' ? 'Work is not running' : !hasMonitoringNotice(device) ? 'Monitoring notice required' : !permitted?'Tracking permission required':null };

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { connectRedis, getSharedConnection, reportRedisError, workspaceKey, withTimeout } from '../queues/connection.js';
 import { getActiveWorkspaceId } from '../modules/workspaces/workspaceContext.js';
+import { storeReadCacheIfCurrent } from './versionedReadCache.js';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const namespace = `announcement-read:${process.env.NODE_ENV || 'development'}:v1`;
@@ -72,12 +73,6 @@ export async function invalidateAnnouncementReads(workspaceId) {
   } catch (error) { ready.state.ready = false; ready.state.retryAt = Date.now() + 5000; reportRedisError('announcement-cache', error); }
 }
 
-const storeIfCurrent = `
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-if (redis.call('GET', KEYS[2]) or '0') ~= ARGV[2] then return 0 end
-redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[4])
-return 1`;
-
 export async function cachedAnnouncementRead({ workspaceId, viewerId, kind, query, access, ttlMs = 30000, cache = true }, load) {
   const ready = cache ? readyClient() : null;
   let versions, key;
@@ -128,8 +123,8 @@ export async function cachedAnnouncementRead({ workspaceId, viewerId, kind, quer
         const remaining = Math.floor(validUntil - Date.now());
         // Keep large history pages and image content out of Redis entirely.
         if (remaining > 0 && Buffer.byteLength(serialized) <= 128 * 1024) {
-          const stored = await command(ready.client.eval(storeIfCurrent, 3, epochKey, versionKey(workspaceId), key,
-            versions[0], versions[1] || '0', `{"validUntil":${validUntil},"data":${serialized}}`, remaining));
+          const stored = await command(storeReadCacheIfCurrent(ready.client, epochKey, versionKey(workspaceId), key,
+            versions, `{"validUntil":${validUntil},"data":${serialized}}`, remaining));
           stats.stored += Number(stored === 1);
         }
       } catch (error) { reportRedisError('announcement-cache', error); }

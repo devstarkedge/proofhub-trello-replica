@@ -22,9 +22,16 @@ const FIFTEEN_MINUTES = 15 * 60 * 1000;
 const SIX_HOURS = 6 * 60 * 60 * 1000;
 const ONE_DAY = 24 * 60 * 60 * 1000;
 
+const ONE_MINUTE = 60 * 1000;
 export async function registerLeaveMaintenanceJobs() {
+  const schedules = await leaveQueue.getRepeatableJobs();
+  for (const schedule of schedules) {
+    if (schedule.name === 'leave-event-delivery' && Number(schedule.every) !== ONE_MINUTE) {
+      await leaveQueue.removeRepeatableByKey(schedule.key);
+    }
+  }
   await leaveQueue.add('leave-event-delivery', {}, {
-    repeat: { every: 15000 }, jobId: 'repeat:leave-event-delivery', removeOnComplete: true, removeOnFail: { count: 50 }
+    repeat: { every: ONE_MINUTE }, jobId: 'repeat:leave-event-delivery', removeOnComplete: true, removeOnFail: { count: 50 }
   });
   await leaveQueue.add('leave-event-delivery', {}, { jobId: 'initial-leave-event-delivery' });
   await leaveQueue.add(

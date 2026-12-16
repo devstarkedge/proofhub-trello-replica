@@ -3,12 +3,16 @@ import { toast } from 'react-toastify';
 import { registerResettable } from './resetRegistry';
 import * as attendanceApi from '../services/attendanceApi';
 
+let loadVersion = 0;
+let scopeVersion = 0;
+
 /**
  * Workspace-scoped pending Regularization Requests approval queue.
  * Backs the live badge on Sidebar ("Attendance"), AttendanceLayout ("Approvals" tab),
  * and AttendanceApprovalsPage with optimistic UI updates.
  */
 const useRegularizationApprovalStore = create((set, get) => ({
+  workspaceId: null,
   queue: [],
   pendingCount: 0,
   loading: false,
@@ -16,18 +20,25 @@ const useRegularizationApprovalStore = create((set, get) => ({
 
   load: async (workspaceId) => {
     if (!workspaceId) {
-      set({ queue: [], pendingCount: 0, loading: false, error: null });
+      get().reset();
       return [];
+    }
+    const version = ++loadVersion;
+    if (get().workspaceId !== workspaceId) {
+      scopeVersion++;
+      set({ workspaceId, queue: [], pendingCount: 0 });
     }
     set({ loading: true, error: null });
     try {
-      const response = await attendanceApi.getRegularizationApprovalQueue();
+      const response = await attendanceApi.getRegularizationApprovalQueue(workspaceId);
+      if (version !== loadVersion) return [];
       const list = Array.isArray(response?.data)
         ? response.data
         : (Array.isArray(response) ? response : []);
       set({ queue: list, pendingCount: list.length, loading: false });
       return list;
     } catch (error) {
+      if (version !== loadVersion) return [];
       // If 403 or unauthorized, clear count gracefully without breaking UI
       set({ queue: [], pendingCount: 0, loading: false, error: error?.message || null });
       return [];
@@ -63,6 +74,7 @@ const useRegularizationApprovalStore = create((set, get) => ({
   decideOptimistic: (approval, decision) => {
     const approvalId = approval._id;
     const state = get();
+    const version = scopeVersion;
     const previousQueue = state.queue;
     const index = previousQueue.findIndex((item) => String(item._id) === String(approvalId));
 
@@ -73,16 +85,21 @@ const useRegularizationApprovalStore = create((set, get) => ({
     attendanceApi
       .decideRegularizationApproval(approvalId, decision)
       .then(() => {
-        window.dispatchEvent(new CustomEvent('attendance-regularization-refresh'));
+        if (version === scopeVersion) {
+          window.dispatchEvent(new CustomEvent('attendance-regularization-refresh'));
+        }
       })
       .catch((error) => {
-        // Rollback on background failure
-        get().restoreApproval(approval, index);
+        if (version === scopeVersion) get().restoreApproval(approval, index);
         toast.error(error?.response?.data?.message || error?.message || `Failed to ${decision.toLowerCase()} request`);
       });
   },
 
-  reset: () => set({ queue: [], pendingCount: 0, loading: false, error: null }),
+  reset: () => {
+    loadVersion++;
+    scopeVersion++;
+    set({ workspaceId: null, queue: [], pendingCount: 0, loading: false, error: null });
+  },
 }));
 
 registerResettable(() => useRegularizationApprovalStore.getState().reset());

@@ -16,8 +16,9 @@ const sweepIntervalMs = config.attendance?.sweepIntervalMs || (60 * 1000);
 /**
  * Register recurring sweeps on cleanupQueue.
  */
+const eventDeliveryIntervalMs = 60 * 1000;
 export async function registerAttendanceMaintenanceJobs() {
-  await cleanupQueue.add('attendance-event-delivery',{}, {repeat:{every:15000},jobId:'repeat:attendance-event-delivery',removeOnComplete:true,removeOnFail:{count:50}});
+  await cleanupQueue.add('attendance-event-delivery',{}, {repeat:{every:eventDeliveryIntervalMs},jobId:'repeat:attendance-event-delivery',removeOnComplete:true,removeOnFail:{count:50}});
   await cleanupQueue.add(
     'attendance-missed-checkout-sweep',
     {},
@@ -31,6 +32,9 @@ export async function registerAttendanceMaintenanceJobs() {
   const schedules = await cleanupQueue.getRepeatableJobs();
   for (const schedule of schedules) {
     if (schedule.name === 'attendance-missed-checkout-sweep' && Number(schedule.every) !== sweepIntervalMs) {
+      await cleanupQueue.removeRepeatableByKey(schedule.key);
+    }
+    if (schedule.name === 'attendance-event-delivery' && Number(schedule.every) !== eventDeliveryIntervalMs) {
       await cleanupQueue.removeRepeatableByKey(schedule.key);
     }
   }

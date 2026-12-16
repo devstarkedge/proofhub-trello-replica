@@ -1,0 +1,21 @@
+services:
+  valkey:
+    image: valkey/valkey:8.1.10
+    command:
+      - valkey-server
+      - --bind
+      - 0.0.0.0
+      - --maxmemory
+      - 25mb
+      - --maxclients
+      - "50"
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+    ports:
+      - "127.0.0.1:${SHARED_VALKEY_PORT:-16379}:6379"
+    tmpfs:
+      - /data
