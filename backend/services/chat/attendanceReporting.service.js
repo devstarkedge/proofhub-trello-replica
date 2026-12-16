@@ -145,7 +145,7 @@ export async function syncReportingDirectory(workspaceId, settings, state) {
   const accessClock = reportingAccessClock([members, roles, overrides, legacyOverrides], now);
   const hash = crypto.createHash('sha256').update(JSON.stringify([4, workspace, departments, members, users, roles, overrides, legacyOverrides, accessClock.expired])).digest('hex');
   const lastSyncedMs = state.syncedAt ? +new Date(state.syncedAt) : 0;
-  const fullReconcileDue = !lastSyncedMs || now - lastSyncedMs >= 30 * 60000;
+  const fullReconcileDue = !lastSyncedMs || now - lastSyncedMs >= 6 * 3600000;
   if (!state.dirty && state.fingerprint === hash && !fullReconcileDue) {
     await ReportingDirectoryState.updateOne(
       { workspaceId, leaseToken: state.leaseToken },
@@ -316,7 +316,8 @@ async function drainAttendanceOutbox(workspaceId, settings, token, limit, priori
           : { workspaceId, leaseToken: token, $or: [{ syncedAt: null }, { syncedAt: { $lte: new Date(Date.now() - 30 * 60000) } }] };
         await ReportingDirectoryState.updateOne(dirtyFilter, { $set: { dirty: true } });
       }
-      const retryDelayMs = Math.min(300000, 1000 * 2 ** Math.min(event.attempts, 9));
+      const maxRetryMs = isForbidden && event.attempts > 12 ? 6 * 3600000 : 300000;
+      const retryDelayMs = Math.min(maxRetryMs, 1000 * 2 ** Math.min(event.attempts, isForbidden ? 15 : 9));
       await AttendanceEvent.updateOne(lease, { $set: { claimedUntil: new Date(0), lastError: `ChatApp reporting delivery failed (${error.response?.status || error.code || 'network'})`,
         availableAt: new Date(Date.now() + retryDelayMs) } });
       logger.warn('Attendance report retained for retry', { eventId: event.key, attempts: event.attempts, status: error.response?.status });
