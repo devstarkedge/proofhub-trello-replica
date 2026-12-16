@@ -22,7 +22,8 @@ import Comment from '../models/Comment.js';
 import Attachment from '../models/Attachment.js';
 import { emitToBoard, emitToUser } from '../realtime/index.js';
 import { refreshCardHierarchyStats } from '../utils/hierarchyStats.js';
-import { handleTaskCompletion } from '../utils/recurrenceScheduler.js';
+import { planCompletionRecurrence, enqueueCompletedSubtask } from '../schedulers/recurringTaskScheduler.js';
+import logger from '../utils/logger.js';
 import { batchCreateActivities, executeBackgroundTasks } from '../utils/activityLogger.js';
 import { slackHooks } from '../utils/slackHooks.js';
 import { chatHooks } from '../utils/chatHooks.js';
@@ -213,7 +214,7 @@ export const createSubtask = asyncHandler(async (req, res, next) => {
 export const updateSubtask = asyncHandler(async (req, res, next) => {
   await authorizeTaskPatch(req, 'subtask', req.params.id);
   req.body = strictUpdate(req.body, SUBTASK_UPDATE_FIELDS);
-  let subtask = await Subtask.findById(req.params.id).populate('task').populate('board');
+  let subtask = await Subtask.findById(req.params.id).select('+recurrenceDispatchAt').populate('task').populate('board');
   if (!subtask) {
     return next(new ErrorResponse('Subtask not found', 404));
   }
@@ -310,6 +311,9 @@ export const updateSubtask = asyncHandler(async (req, res, next) => {
     updates.order = req.body.order;
   }
 
+  const completionRecurrence = await planCompletionRecurrence(subtask, updates.status);
+  if (completionRecurrence) updates.recurrenceDispatchAt = completionRecurrence.dueAt;
+
   const hasNonTrackedTimeChanges = hasEffectiveFieldChanges(
     req.body,
     oldSubtask,
@@ -354,9 +358,11 @@ export const updateSubtask = asyncHandler(async (req, res, next) => {
           type: 'status_changed',
           description: `Changed status from ${oldSubtask.status} to ${subtask.status}`
         });
-        // Handle recurring task completion triggers
         if (subtask.status === 'done' || subtask.status === 'closed') {
-          await handleTaskCompletion(subtask._id, subtask.status);
+          if (completionRecurrence) {
+            try { await enqueueCompletedSubtask(subtask, completionRecurrence); }
+            catch (error) { logger.warn('Recurring completion will retry from MongoDB', { code: error.code || error.name }); }
+          }
 
           // Send Slack/Chat notification for subtask completion — ensure board has department
           const parentTask = await Card.findById(taskId).populate('board', 'name department');

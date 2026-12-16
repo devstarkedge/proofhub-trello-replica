@@ -7,7 +7,7 @@ import { ErrorResponse } from '../middleware/errorHandler.js';
 
 /** An occurrence and its schedule advancement commit together. The same key
  * always returns the original instance, including after a worker retry. */
-export async function executeRecurrence(recurringTaskId, { occurrenceKey, expectedOccurrence, actorId, session: providedSession } = {}) {
+export async function executeRecurrence(recurringTaskId, { occurrenceKey, expectedOccurrence, completionDueAt, actorId, session: providedSession } = {}) {
   if (typeof occurrenceKey !== 'string' || !occurrenceKey || occurrenceKey.length > 200) throw new ErrorResponse('A stable occurrence key is required', 400);
   const session = providedSession || await mongoose.startSession();
   let result;
@@ -31,7 +31,8 @@ export async function executeRecurrence(recurringTaskId, { occurrenceKey, expect
       const card = await Card.findById(recurrence.card).session(session).select('title board').lean();
       if (!card || String(card.board) !== String(recurrence.board)) throw new ErrorResponse('Recurring parent not found', 404);
       const template = recurrence.subtaskTemplate || {};
-      const dueDate = recurrence.nextOccurrence || new Date();
+      const dueDate = completionDueAt && recurrence.scheduleType === 'daysAfter'
+        ? completionDueAt : recurrence.nextOccurrence || new Date();
       let startDate = null;
       if (recurrence.startDate && recurrence.dueDate) startDate = new Date(new Date(dueDate).getTime() - Math.ceil((recurrence.dueDate - recurrence.startDate) / 86400000) * 86400000);
       const subtask = new Subtask({

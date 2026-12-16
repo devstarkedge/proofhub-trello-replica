@@ -36,8 +36,7 @@ import { chatHooks } from "../utils/chatHooks.js";
 import { runBackground, notifyProjectUpdatedInBackground } from '../utils/backgroundTasks.js';
 import { 
   notifyProjectCreatedInBackground, 
-  sendProjectEmailsInBackground, 
-  logProjectActivityInBackground 
+  sendProjectEmailsInBackground
 } from "../utils/backgroundTasks.js";
 import {
   uploadProjectCover,
@@ -676,6 +675,13 @@ export const createBoard = asyncHandler(async (req, res, next) => {
   };
 
   const defaultLists = ['To Do', 'In Progress', 'Review', 'Done'];
+  const boardCreatedActivity = board => ({
+    workspaceId: board.workspaceId,
+    type: 'board_created',
+    description: `Created board "${name}"`,
+    user: req.user.id,
+    board: board._id,
+  });
   let board;
   if (milestoneSchedule) {
     const session = await mongoose.startSession();
@@ -701,6 +707,7 @@ export const createBoard = asyncHandler(async (req, res, next) => {
             userAgent: req.get('user-agent')
           }
         });
+        await Activity.create([boardCreatedActivity(board)], { session });
       }, {
         readConcern: { level: 'snapshot' },
         writeConcern: { w: 'majority' }
@@ -718,6 +725,7 @@ export const createBoard = asyncHandler(async (req, res, next) => {
       board: board._id,
       position
     })));
+    await Activity.create(boardCreatedActivity(board));
   }
 
   // Populate board for response (essential, do synchronously)
@@ -744,14 +752,6 @@ export const createBoard = asyncHandler(async (req, res, next) => {
 
   // Run heavy tasks in background (after response is sent)
   if (runBackgroundTasks) {
-    // Log activity in background
-    logProjectActivityInBackground({
-      type: "board_created",
-      description: `Created board "${name}"`,
-      user: req.user.id,
-      board: board._id,
-    });
-
     // Send notifications in background
     notifyProjectCreatedInBackground(board, req.user.id);
 
@@ -764,14 +764,6 @@ export const createBoard = asyncHandler(async (req, res, next) => {
     }
 
   } else {
-    // Synchronous fallback for non-optimistic requests
-    await Activity.create({
-      type: "board_created",
-      description: `Created board "${name}"`,
-      user: req.user.id,
-      board: board._id,
-    });
-
     await notificationService.notifyProjectCreated(board, req.user.id);
 
     // Dispatch chat webhook (fire-and-forget)

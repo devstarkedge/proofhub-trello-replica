@@ -13,6 +13,7 @@ import { recurrenceJobIdentity } from '../services/recurrenceJobIdentity.js';
 import { Worker } from '../queues/runtime.js';
 import { getWorkerConnection } from '../queues/connection.js';
 import RecurringTask from '../models/RecurringTask.js';
+import Subtask from '../models/Subtask.js';
 import { emitToBoard } from '../realtime/index.js';
 import { refreshCardHierarchyStats } from '../utils/hierarchyStats.js';
 import { scheduleNextOccurrence } from '../schedulers/recurringTaskScheduler.js';
@@ -26,15 +27,30 @@ const JOB_HANDLERS = {
    * After success, self-schedule the next occurrence.
    */
   async 'generate-task-instance'(job) {
-    const { recurringTaskId } = job.data;
+    const { recurringTaskId, workspaceId, sourceSubtaskId, completionDueAt } = job.data;
 
     // This worker runs outside any Express request, so there is no ambient
     // workspace context — look the task up unscoped (its own _id already
     // disambiguates it), then run everything else inside its workspace.
-    let recurringTask = await workspaceContext.runUnscoped(
-      async () => await RecurringTask.findById(recurringTaskId)
-    );
+    const loadRecurrence = () => RecurringTask.findById(recurringTaskId).exec();
+    let recurringTask = workspaceId
+      ? await workspaceContext.run({ workspaceId }, loadRecurrence)
+      : await workspaceContext.runUnscoped(loadRecurrence);
+    let completionFilter;
+    if (sourceSubtaskId && workspaceId && completionDueAt) {
+      const dueAt = new Date(completionDueAt);
+      const source = await workspaceContext.run({ workspaceId }, () => Subtask.findOne({
+        _id: sourceSubtaskId, recurringTaskId, recurrenceDispatchAt: dueAt,
+      }).select('_id workspaceId recurringTaskId').lean().exec());
+      if (!source) return { skipped: true, reason: 'completion already handled or superseded' };
+      completionFilter = { _id: source._id, workspaceId: source.workspaceId, recurringTaskId: source.recurringTaskId, recurrenceDispatchAt: dueAt };
+    }
+    // Clearing internal dispatch metadata must not change the subtask's edit revision.
+    const clearCompletion = async () => {
+      if (completionFilter) await Subtask.collection.updateOne(completionFilter, { $unset: { recurrenceDispatchAt: '' } });
+    };
     if (!recurringTask) {
+      await clearCompletion();
       return { skipped: true, reason: 'inactive or not found' };
     }
 
@@ -43,9 +59,13 @@ const JOB_HANDLERS = {
       if (identity.skipped) return identity;
       const { occurrenceKey, expectedOccurrence } = identity;
       const result = await executeRecurrence(recurringTaskId, {
-        occurrenceKey, expectedOccurrence, actorId: recurringTask.createdBy
+        occurrenceKey, expectedOccurrence, completionDueAt: completionFilter?.recurrenceDispatchAt,
+        actorId: recurringTask.createdBy
       });
-      if (result.skipped) return result;
+      if (result.skipped) {
+        await clearCompletion();
+        return result;
+      }
       const { subtask } = result;
       recurringTask = result.recurrence;
 
@@ -73,6 +93,7 @@ const JOB_HANDLERS = {
       if (recurringTask.isActive && recurringTask.nextOccurrence) {
         await scheduleNextOccurrence(recurringTask);
       }
+      await clearCompletion();
 
       console.log(
         `[Worker:RecurringTask] generated subtask for ${recurringTaskId} (occurrence #${recurringTask.completedOccurrences})`

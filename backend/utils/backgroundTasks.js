@@ -25,7 +25,6 @@ import {
   enqueueUserRegisteredNotification,
   enqueueUserCreatedNotification,
   enqueuePush,
-  enqueueActivity,
 } from '../queues/index.js';
 
 // BullMQ jobs are serialized through Redis to a separate worker execution —
@@ -148,20 +147,6 @@ export const sendProjectEmailsInBackground = (board, members) => {
 
 // ─── Activity Logging ───────────────────────────────────────────────────────
 
-export const logProjectActivityInBackground = (activityData) => {
-  if (isQueueActive()) {
-    enqueueActivity(withWorkspace(activityData)).catch((err) =>
-      console.error('Failed to enqueue activity:', err.message)
-    );
-    return;
-  }
-  runBackground(async () => {
-    try {
-      const Activity = (await import('../models/Activity.js')).default;
-      await Activity.create(activityData);
-    } catch (err) { console.error('logProjectActivityInBackground error:', err); }
-  });
-};
 
 // ─── Admin Notifications ────────────────────────────────────────────────────
 
@@ -245,5 +230,4 @@ export default {
   startBackgroundJobs,
   notifyProjectCreatedInBackground,
   sendProjectEmailsInBackground,
-  logProjectActivityInBackground,
 };

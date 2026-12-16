@@ -13,6 +13,7 @@ import { startTaskImportWorker, getTaskImportWorker, recoverTaskImports } from '
  */
 import { allQueues, announcementQueue } from './index.js';
 import { closeSharedConnection, connectRedis, withTimeout } from './connection.js';
+import { startScheduleRecovery } from './scheduleRecovery.js';
 import config from '../config/index.js';
 import { startEmailWorker, getEmailWorker } from '../workers/emailWorker.js';
 import { startNotificationWorker, getNotificationWorker } from '../workers/notificationWorker.js';
@@ -28,7 +29,8 @@ import { registerMaintenanceJobs } from '../schedulers/maintenanceScheduler.js';
 import { registerLeaveMaintenanceJobs } from '../schedulers/leaveMaintenanceScheduler.js';
 import { registerAttendanceMaintenanceJobs } from '../schedulers/attendanceMaintenanceScheduler.js';
 import { recoverAnnouncementSchedules } from '../schedulers/announcementScheduler.js';
-import { recoverRecurringSchedules } from '../schedulers/recurringTaskScheduler.js';
+import { recoverCompletionSchedules, recoverRecurringSchedules } from '../schedulers/recurringTaskScheduler.js';
+import { ensureRecurrenceDispatchIndex } from '../models/Subtask.js';
 import { recoverReminderSchedules } from '../schedulers/reminderScheduler.js';
 import { recoverSlackBatchSchedules } from '../schedulers/slackBatchScheduler.js';
 import { recoverSlackDigestSchedules } from '../schedulers/slackDigestScheduler.js';
@@ -40,6 +42,21 @@ import { startHubSpotWorker, getHubSpotWorker, recoverHubSpotWork } from '../wor
 let _initialized = false;
 let _accepting = false;
 let _initializing = null;
+let stopScheduleRecovery;
+
+async function restoreSchedules() {
+  await registerMaintenanceJobs();
+  await registerLeaveMaintenanceJobs();
+  await registerAttendanceMaintenanceJobs();
+  const recovery = await Promise.allSettled([
+    recoverTaskImports(), recoverHubSpotWork(),
+    recoverAnnouncementSchedules(), recoverRecurringSchedules(), recoverReminderSchedules(),
+    recoverCompletionSchedules(),
+    recoverSlackBatchSchedules(), recoverSlackDigestSchedules(), recoverCardDueDateSchedules(),
+    recoverLeaveApprovalReminderSchedules(),
+  ]);
+  if (recovery.some(result => result.status === 'rejected')) throw new Error('Job schedule recovery failed');
+}
 
 /**
  * Remove repeatable jobs that no longer have handlers (left over from the
@@ -89,7 +106,8 @@ export async function initQueues() {
   if (_initializing) return _initializing;
   _initializing = (async () => {
     try {
-      await connectRedis();
+      const redis = await connectRedis();
+      if (config.isProd) await ensureRecurrenceDispatchIndex();
       _accepting = true;
       // Both backends run the same processors, concurrency limits and schedules.
       const workers = [
@@ -100,18 +118,9 @@ export async function initQueues() {
       ];
       await Promise.all(workers.map(worker => withTimeout(worker.waitUntilReady(), config.redis.connectTimeoutMs, 'Job')));
       await removeStaleRepeatableJobs();
-      await registerMaintenanceJobs();
-      await registerLeaveMaintenanceJobs();
-      await registerAttendanceMaintenanceJobs();
-      const recovery = await Promise.allSettled([
-        recoverTaskImports(), recoverHubSpotWork(),
-        recoverAnnouncementSchedules(), recoverRecurringSchedules(), recoverReminderSchedules(),
-        recoverSlackBatchSchedules(), recoverSlackDigestSchedules(), recoverCardDueDateSchedules(),
-        recoverLeaveApprovalReminderSchedules(),
-      ]);
-      if (recovery.some(result => result.status === 'rejected')) throw new Error('Job schedule recovery failed');
+      stopScheduleRecovery = await startScheduleRecovery(redis, restoreSchedules, config.redis.queuePrefix);
       _initialized = true;
-      logger.info('Job service initialized', { mode: config.redis.enabled ? 'production' : 'local', workers: workers.length });
+      logger.info('Job service initialized', { mode: config.redis.enabled ? 'redis' : 'local', workers: workers.length });
       return config.redis.enabled;
     } catch (error) {
       await shutdownQueues();
@@ -128,6 +137,11 @@ export function isQueueActive() {
 
 export async function shutdownQueues() {
   _accepting = false;
+  const restoration = stopScheduleRecovery?.();
+  stopScheduleRecovery = undefined;
+  if (restoration) {
+    await withTimeout(restoration, config.redis.shutdownTimeoutMs, 'Job schedule recovery').catch(() => {});
+  }
   const workers = [
     getTaskImportWorker(), getHubSpotWorker(),
     getEmailWorker(), getNotificationWorker(), getActivityWorker(), getAnnouncementWorker(),

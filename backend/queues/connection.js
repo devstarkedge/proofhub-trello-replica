@@ -57,10 +57,15 @@ class ManagedRedis extends IORedis {
   }
 }
 
-function track(client, role) {
+function trackLifetime(client) {
+  if (clients.has(client)) return;
   clients.add(client);
-  client.on('error', error => reportRedisError(role, error));
   client.once('end', () => clients.delete(client));
+}
+
+function track(client, role) {
+  trackLifetime(client);
+  client.on('error', error => reportRedisError(role, error));
   return client;
 }
 
@@ -99,6 +104,9 @@ export async function connectRedis({ cacheOnly = false } = {}) {
   if (connecting) return connecting;
   const client = getSharedConnection();
   if (client.status === 'ready') return client;
+  // An explicitly disconnected shared client can be reused by connectRedis.
+  // Register its new lifetime so graceful shutdown still owns the socket.
+  trackLifetime(client);
   connecting = (async () => {
     try {
       const ready = ['wait', 'end'].includes(client.status) ? client.connect() : new Promise((resolve, reject) => {
@@ -114,7 +122,7 @@ export async function connectRedis({ cacheOnly = false } = {}) {
     } catch (error) {
       reportRedisError('startup', error);
       client.disconnect();
-      throw serviceUnavailable('Production Redis');
+      throw serviceUnavailable('Redis');
     } finally { connecting = null; }
   })();
   return connecting;

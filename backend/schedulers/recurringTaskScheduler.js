@@ -14,6 +14,7 @@
 import { recurringTaskQueue } from '../queues/index.js';
 import { isQueueActive } from '../queues/queueManager.js';
 import RecurringTask from '../models/RecurringTask.js';
+import Subtask from '../models/Subtask.js';
 import logger from '../utils/logger.js';
 import * as workspaceContext from '../modules/workspaces/workspaceContext.js';
 
@@ -53,7 +54,7 @@ async function removePendingRecurringJob(recurringTaskId) {
 /**
  * Schedule the next occurrence for a recurring task as a delayed BullMQ job.
  * Only for `onSchedule` behavior. Completion-triggered recurrences are handled
- * by `enqueueCompletionTriggered()`.
+ * by the durable subtask completion trigger.
  */
 export async function scheduleNextOccurrence(recurringTask) {
   if (!isQueueActive()) return;
@@ -90,31 +91,60 @@ export async function scheduleNextOccurrence(recurringTask) {
   }
 }
 
-/**
- * Enqueue a job for completion-triggered recurrences (whenComplete, whenDone, daysAfter).
- * Called from the subtask completion handler.
- * @param {string} recurringTaskId
- * @param {number} delayMs - 0 for immediate (whenComplete/whenDone), N days in ms for daysAfter
- */
-export async function enqueueCompletionTriggered(recurringTaskId, delayMs = 0, sourceSubtaskId) {
+export async function planCompletionRecurrence(subtask, nextStatus) {
+  if (!subtask.isRecurring || !subtask.recurringTaskId || subtask.recurrenceDispatchAt
+    || subtask.status === nextStatus || !['done', 'closed'].includes(nextStatus)) return null;
+
+  const recurrence = await RecurringTask.findOne({
+    _id: subtask.recurringTaskId, workspaceId: subtask.workspaceId, isActive: true,
+  }).select('recurBehavior scheduleType daysAfterOptions').lean();
+  if (!recurrence || (recurrence.recurBehavior !== 'whenDone'
+    && !(recurrence.recurBehavior === 'whenComplete' && nextStatus === 'closed'))) return null;
+
+  const trackNextOccurrence = recurrence.scheduleType === 'daysAfter';
+  const delay = trackNextOccurrence ? (recurrence.daysAfterOptions?.days || 1) * 86400000 : 0;
+  return { dueAt: new Date(Date.now() + delay), trackNextOccurrence };
+}
+
+export async function enqueueCompletedSubtask(subtask, { dueAt, trackNextOccurrence = false }) {
   if (!isQueueActive()) return;
 
-  const id = recurringTaskId.toString();
-  if (!sourceSubtaskId) throw new Error('Completion recurrences require the source subtask');
-  const jobId = `recur-completion-${id}-${sourceSubtaskId}`;
+  const workspaceId = String(subtask.workspaceId);
+  const id = String(subtask.recurringTaskId);
+  const sourceSubtaskId = String(subtask._id);
+  if (trackNextOccurrence) {
+    await RecurringTask.updateOne({ _id: id, workspaceId, isActive: true, scheduleType: 'daysAfter' }, {
+      $set: { nextOccurrence: dueAt },
+    });
+  }
 
   await recurringTaskQueue.add(
     'generate-task-instance',
-    { recurringTaskId: id, occurrenceKey: `completion:${sourceSubtaskId}` },
+    { recurringTaskId: id, workspaceId, sourceSubtaskId, completionDueAt: dueAt.toISOString(), occurrenceKey: `completion:${sourceSubtaskId}` },
     {
-      jobId,
-      delay: Math.max(0, delayMs),
+      jobId: `recur-completion-${id}-${sourceSubtaskId}`,
+      delay: Math.max(0, dueAt.getTime() - Date.now()),
       removeOnComplete: true,
-      removeOnFail: { count: 50 },
+      // MongoDB retains the pending trigger. A failed Redis job must not
+      // reserve its ID and prevent the next recovery sweep from retrying it.
+      removeOnFail: true,
       attempts: 3,
       backoff: { type: 'exponential', delay: 2000 },
     }
   );
+}
+
+export async function recoverCompletionSchedules() {
+  const cutoff = new Date(Date.now() + 60000);
+  const candidates = await workspaceContext.runUnscoped(() => Subtask.find({
+    recurrenceDispatchAt: { $type: 'date', $lte: cutoff },
+  }).select('_id workspaceId recurringTaskId +recurrenceDispatchAt').sort({ recurrenceDispatchAt: 1 }).limit(50).lean().exec());
+
+  for (const subtask of candidates) {
+    await workspaceContext.run({ workspaceId: subtask.workspaceId }, () => enqueueCompletedSubtask(subtask, {
+      dueAt: subtask.recurrenceDispatchAt,
+    }));
+  }
 }
 
 /**

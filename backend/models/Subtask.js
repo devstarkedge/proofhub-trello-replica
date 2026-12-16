@@ -172,6 +172,7 @@ const subtaskSchema = new mongoose.Schema({
     ref: 'RecurringTask'
   },
   occurrenceKey: { type: String, maxlength: 200 },
+  recurrenceDispatchAt: { type: Date, select: false },
   createdBy: {
     immutable: true,
     type: mongoose.Schema.Types.ObjectId,
@@ -201,10 +202,19 @@ subtaskSchema.index({ workspaceId: 1, assignees: 1, status: 1 });
 subtaskSchema.index({ workspaceId: 1, dueDate: 1 });
 subtaskSchema.index({ workspaceId: 1, isRecurring: 1, recurringTaskId: 1 });
 subtaskSchema.index({ workspaceId: 1, recurringTaskId: 1, occurrenceKey: 1 }, { unique: true, partialFilterExpression: { occurrenceKey: { $type: 'string' } } });
+const recurrenceDispatchIndex = { recurrenceDispatchAt: 1 };
+const recurrenceDispatchFilter = { recurrenceDispatchAt: { $type: 'date' } };
+subtaskSchema.index(recurrenceDispatchIndex, { partialFilterExpression: recurrenceDispatchFilter });
 
 subtaskSchema.plugin(workspaceScopePlugin);
 subtaskSchema.plugin(tenantReferencesPlugin, { members: ['assignees', 'watchers'], references: { task: 'Card', board: 'Board', tags: 'Label', coverImage: 'Attachment' }, parent: { field: 'task', model: 'Card' } });
 subtaskSchema.plugin(optimisticWritesPlugin);
 
-export default mongoose.model('Subtask', subtaskSchema);
+const Subtask = mongoose.model('Subtask', subtaskSchema);
+
+export function ensureRecurrenceDispatchIndex() {
+  return Subtask.collection.createIndex(recurrenceDispatchIndex, { partialFilterExpression: recurrenceDispatchFilter });
+}
+
+export default Subtask;
 

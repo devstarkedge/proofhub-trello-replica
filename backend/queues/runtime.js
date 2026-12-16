@@ -21,7 +21,9 @@ export class Queue {
   instance() {
     if (config.redis.enabled) getReadyConnection();
     if (!this.queue) {
-      this.queue = config.redis.enabled ? new BullQueue(this.name, { ...this.opts, connection: getReadyConnection() }) : new LocalQueue(this.name, this.opts);
+      this.queue = config.redis.enabled
+        ? new BullQueue(this.name, { ...this.opts, prefix: config.redis.queuePrefix, connection: getReadyConnection() })
+        : new LocalQueue(this.name, this.opts);
       this.queue.on('error', error => config.redis.enabled ? reportRedisError(`queue:${this.name}`, error) : logger.error('Local job service failed', { queue: this.name }));
     }
     return this.queue;
@@ -60,7 +62,11 @@ export class Worker {
     const processJob = job => job.data?.workspaceId
       ? workspaceContext.run({ workspaceId: job.data.workspaceId }, () => processor(wrapJob(job)))
       : workspaceContext.runUnscoped(() => processor(wrapJob(job)));
-    const worker = config.redis.enabled ? new BullWorker(name, processJob, { ...opts, connection: getReadyConnection() }) : new LocalWorker(name, processJob, opts);
+    // An empty queue can block longer. A new job signals the blocking socket,
+    // while stalled-job recovery keeps BullMQ's existing cadence.
+    const worker = config.redis.enabled
+      ? new BullWorker(name, processJob, { drainDelay: 30, ...opts, prefix: config.redis.queuePrefix, connection: getReadyConnection() })
+      : new LocalWorker(name, processJob, opts);
     worker.on('error', error => config.redis.enabled ? reportRedisError(`worker:${name}`, error) : logger.error('Local job execution failed', { queue: name }));
     return worker;
   }

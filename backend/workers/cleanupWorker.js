@@ -1,5 +1,6 @@
 import { recoverTaskImports } from './taskImportWorker.js';
 import { recoverPendingAnnouncementDeliveries } from '../schedulers/announcementScheduler.js';
+import { recoverCompletionSchedules } from '../schedulers/recurringTaskScheduler.js';
 import { processAllAttendanceEvents } from '../modules/attendance/attendanceEvents.service.js';
 import { processFileDeletionJobs } from '../services/fileDeletionJobs.js';
 /**
@@ -25,6 +26,8 @@ const JOB_HANDLERS = {
     await recoverTaskImports();
     try { await recoverPendingAnnouncementDeliveries(); }
     catch (error) { console.warn('[Announcement] Pending delivery will retry:', error.message); }
+    try { await recoverCompletionSchedules(); }
+    catch (error) { console.warn('[Recurrence] Completion deliveries will retry:', error.code || error.name); }
     return processFileDeletionJobs();
   },
   async 'attendance-event-delivery'(){await processAllAttendanceEvents();return {status:'ok'};},
