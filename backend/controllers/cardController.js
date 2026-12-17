@@ -790,6 +790,16 @@ export const createCard = asyncHandler(async (req, res) => {
   res.status(201).json({ success: true, data });
 });
 
+export const buildCardUpdatedSocketUpdates = (reqBody, card) => {
+  const socketUpdates = { ...reqBody, movementRevision: card?.movementRevision };
+  for (const field of ['assignees', 'members', 'coverImage', 'estimationTime', 'loggedTime', 'billedTime']) {
+    if (Object.hasOwn(reqBody, field)) {
+      socketUpdates[field] = card?.[field];
+    }
+  }
+  return socketUpdates;
+};
+
 // @desc    Update card
 // @route   PUT /api/cards/:id
 // @access  Private
@@ -1149,10 +1159,10 @@ export const updateCard = asyncHandler(async (req, res, next) => {
     }
   }
 
-  // Emit real-time update
+  // Emit real-time update with populated reference fields from the saved card
   emitToBoard(card.board.toString(), 'card-updated', {
     cardId: card._id,
-    updates: { ...req.body, movementRevision: card.movementRevision },
+    updates: buildCardUpdatedSocketUpdates(req.body, card),
     updatedBy: {
       id: req.user.id,
       name: req.user.name

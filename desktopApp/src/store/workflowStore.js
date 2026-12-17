@@ -535,6 +535,18 @@ const useWorkflowStore = create(
           if (!existingCard) return {};
           if (Number.isInteger(updates.__v) && Number.isInteger(existingCard.__v) && updates.__v < existingCard.__v) return {};
           const patch = { ...updates };
+          if (Array.isArray(patch.assignees) && patch.assignees.some(a => typeof a === 'string')) {
+            const knownById = new Map();
+            for (const user of existingCard.assignees || []) {
+              if (user && typeof user === 'object' && user._id) knownById.set(String(user._id), user);
+            }
+            for (const user of state.board?.members || []) {
+              if (user && typeof user === 'object' && user._id && !knownById.has(String(user._id))) {
+                knownById.set(String(user._id), { _id: user._id, name: user.name, email: user.email, avatar: user.avatar });
+              }
+            }
+            patch.assignees = patch.assignees.map(a => (a && typeof a === 'object' ? a : knownById.get(String(a)) || a));
+          }
           const moves = moveQueues.get(moveKey(cacheScope(), state.currentProjectId));
           if (moves?.pending) {
             // An earlier move's echo can also shift other pending cards.
