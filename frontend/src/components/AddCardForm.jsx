@@ -93,13 +93,14 @@ const AddCardForm = memo(({ listId, onAdd, onCancel }) => {
         </div>
         
         {/* Actions bar */}
-        <div className="flex items-center justify-between mt-3 pt-3 border-t border-gray-100/80">
-          <div className="flex items-center gap-2">
+        <div className="@container flex items-center justify-between gap-2 mt-3 pt-3 border-t border-gray-100/80">
+          <div className="flex items-center gap-2 min-w-0">
             {/* Add card button */}
             <button
+              type="button"
               onClick={handleSubmit}
               disabled={!isValid}
-              className="group relative flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-all duration-200 overflow-hidden"
+              className="group relative shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-semibold whitespace-nowrap transition-all duration-200 overflow-hidden"
               style={{
                 background: isValid 
                   ? 'linear-gradient(135deg, #8B5CF6 0%, #7C3AED 100%)'
@@ -120,28 +121,29 @@ const AddCardForm = memo(({ listId, onAdd, onCancel }) => {
                 }}
               />
               
-              <Plus size={14} className="relative z-10" strokeWidth={2.5} />
-              <span className="relative z-10">Add Card</span>
+              <Plus size={14} className="relative z-10 shrink-0" strokeWidth={2.5} />
+              <span className="relative z-10 whitespace-nowrap">Add Card</span>
               
               {/* Sparkle effect when valid */}
               {isValid && (
                 <Sparkles 
                   size={12} 
-                  className="relative z-10 opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:rotate-12" 
+                  className="relative z-10 shrink-0 opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:rotate-12" 
                 />
               )}
             </button>
             
             {/* Quick tip */}
-            <span className="text-[10px] text-gray-400 font-medium hidden sm:inline">
+            <span className="text-[10px] text-gray-400 font-medium whitespace-nowrap hidden @min-[230px]:inline">
               Press Enter ↵
             </span>
           </div>
           
           {/* Cancel button */}
           <button
+            type="button"
             onClick={onCancel}
-            className="group flex items-center justify-center w-8 h-8 rounded-lg transition-all duration-200 hover:bg-gray-100"
+            className="group shrink-0 flex items-center justify-center w-8 h-8 rounded-lg transition-all duration-200 hover:bg-gray-100"
             title="Cancel (Esc)"
           >
             <X 

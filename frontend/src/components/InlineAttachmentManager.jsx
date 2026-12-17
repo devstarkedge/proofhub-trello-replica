@@ -20,6 +20,8 @@ const DocumentViewerModal = lazy(() => import('./DocumentViewerModal'));
  * - Handles upload progress display
  */
 
+const EMPTY_ATTACHMENTS = [];
+
 const getFileIcon = (fileType) => {
   switch (fileType) {
     case 'image': return <FileImage size={16} className="text-blue-500" />;
@@ -177,7 +179,7 @@ const InlineAttachmentManager = memo(({
 
   // Get attachments from store
   const entityKey = getEntityKey(entityType, entityId);
-  const attachments = useAttachmentStore(state => state.attachments[entityKey] || []);
+  const attachments = useAttachmentStore(state => state.attachments[entityKey] ?? EMPTY_ATTACHMENTS);
   const uploadProgress = useAttachmentStore(state => state.uploadProgress);
   const deleteAttachment = useAttachmentStore(state => state.deleteAttachment);
 

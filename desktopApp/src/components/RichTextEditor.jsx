@@ -425,7 +425,7 @@ const RichTextEditor = ({
 
   // Update editor attributes when isExpanded changes
   useEffect(() => {
-    if (editor) {
+    if (editor && !editor.isDestroyed) {
       editor.setOptions({
         editorProps: {
           attributes: {
@@ -437,8 +437,8 @@ const RichTextEditor = ({
   }, [editor, getEditorSizeClass]);
 
   useEffect(() => {
-    if (editor && content !== editor.getHTML()) {
-      editor.commands.setContent(content || '');
+    if (editor && !editor.isDestroyed && content !== editor.getHTML()) {
+      editor.commands.setContent(content || '', false);
     }
   }, [content, editor]);
 
