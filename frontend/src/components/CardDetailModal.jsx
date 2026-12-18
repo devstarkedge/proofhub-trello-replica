@@ -1814,7 +1814,7 @@ const CardDetailModal = React.memo(({
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        className={`fixed inset-0 flex items-start justify-center p-4 overflow-y-auto backdrop-blur-sm ${overlayClass}`}
+        className={`fixed inset-0 flex items-center justify-center p-4 overflow-hidden overscroll-contain backdrop-blur-sm ${overlayClass}`}
         style={{ zIndex: 60 + depth }}
         onClick={(e) => e.target === e.currentTarget && handleRequestClose()}
       >
@@ -1825,7 +1825,7 @@ const CardDetailModal = React.memo(({
           animate="visible"
           exit="exit"
           transition={{ duration: 0.2 }}
-          className="bg-white rounded-xl w-full max-w-7xl mt-4 mb-4 shadow-2xl max-h-[95vh] overflow-y-auto relative"
+          className="bg-white rounded-xl w-full max-w-7xl shadow-2xl max-h-[min(95vh,calc(100vh-2rem))] overflow-y-auto overscroll-contain relative"
         >
           {cardDataLoading ? (
             <div className="p-6 lg:p-8 animate-pulse">
