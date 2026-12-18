@@ -569,8 +569,13 @@ async function queueNotification(notificationData) {
     entityType,
     relatedBoard,
     sender,
-    priority = 'medium'
+    priority: rawPriority
   } = notificationData;
+
+  // Card/Subtask schemas allow explicit `null` when no priority is selected;
+  // fall back on `null` the same way as `undefined` while keeping Mongoose enum
+  // validation intact for non-null unsupported values.
+  const priority = rawPriority ?? 'medium';
 
   // Create notification record
   const notification = await SlackNotification.create({

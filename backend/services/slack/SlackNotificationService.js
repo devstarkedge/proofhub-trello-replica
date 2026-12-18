@@ -102,8 +102,13 @@ class SlackNotificationService {
         return null;
       }
 
+      // Tasks without an explicitly selected priority store `null` on Card/Subtask;
+      // treat `null` as omitted (`undefined`) so preference checks and queue persistence
+      // apply optional-field semantics without masking non-null invalid values.
+      const resolvedPriority = priority === null ? undefined : priority;
+
       // Check if user should receive this notification
-      if (!slackUser.shouldReceiveNotification(type, priority)) {
+      if (!slackUser.shouldReceiveNotification(type, resolvedPriority)) {
         console.log(`Notification ${type} filtered by user preferences for user ${user.name}`);
         return null;
       }
@@ -120,7 +125,7 @@ class SlackNotificationService {
       // Check quiet hours
       if (slackUser.isInQuietHours() && !forceImmediate && !critical) {
         // Queue for later or add to digest
-        await this.handleQuietHoursNotification(slackUser, notificationData);
+        await this.handleQuietHoursNotification(slackUser, { ...notificationData, priority: resolvedPriority });
         return { status: 'queued_quiet_hours' };
       }
 
@@ -130,7 +135,7 @@ class SlackNotificationService {
         !forceImmediate &&
         !critical // Critical types always deliver immediately
       ) {
-        return this.addToBatch(slackUser, notificationData);
+        return this.addToBatch(slackUser, { ...notificationData, priority: resolvedPriority });
       }
 
       // Use pre-built payload or build one
@@ -159,7 +164,7 @@ class SlackNotificationService {
         entityType: task ? 'Card' : comment ? 'Comment' : announcement ? 'Announcement' : undefined,
         relatedBoard: board?._id,
         sender: triggeredBy,
-        priority
+        priority: resolvedPriority
       });
 
       // Update App Home
