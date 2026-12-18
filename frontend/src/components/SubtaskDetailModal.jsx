@@ -687,6 +687,7 @@ const SubtaskDetailModal = ({
       setAssignees(prev => [...prev, memberId]);
       const member = teamMembers.find(m => m._id === memberId);
       if (member) mergeAssigneeDetails([member]);
+      setSearchQuery("");
     }
   }, [assignees, teamMembers, mergeAssigneeDetails]);
 
