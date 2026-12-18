@@ -2,8 +2,11 @@ import mongoose from 'mongoose';
 import { DateTime } from 'luxon';
 import Card from '../../models/Card.js';
 import Board from '../../models/Board.js';
+import User from '../../models/User.js';
 import Workspace from '../../models/Workspace.js';
 import { emitToBoard, emitToWorkspace, emitFinanceDataRefresh } from '../../realtime/emitters.js';
+import { emitTimeEntryWebhook } from '../../utils/chatTimeTracking.js';
+import logger from '../../utils/logger.js';
 import { ErrorResponse } from '../../middleware/errorHandler.js';
 import { dateOnlyToInstant, getWorkspaceTimezone, instantToDateOnlyKey } from '../leave/leaveTimezone.util.js';
 import { WorkSession } from './tracking.models.js';
@@ -186,11 +189,61 @@ export async function publishLoggedTime(workspaceId, taskIds) {
   emitToWorkspace('team-logged-time:changed', { workspaceId }, workspaceId);
 }
 
+export async function emitAutoLoggedTimeWebhooks(workspaceId, userId, postedRows = []) {
+  const validRows = postedRows.filter(row => row?.task && row?._id && row?.status === 'POSTED');
+  if (!validRows.length) return;
+
+  const taskIds = [...new Set(validRows.map(row => id(row.task)))];
+  const [cards, actor] = await Promise.all([
+    Card.find({ workspaceId, _id: { $in: taskIds } })
+      .select('title board workspaceId loggedTime estimationTime billedTime')
+      .lean(),
+    userId ? User.findById(userId).select('name email role avatar').lean() : Promise.resolve(null),
+  ]);
+  if (!cards.length) return;
+
+  const cardMap = new Map(cards.map(card => [id(card), card]));
+  const boardIds = [...new Set(cards.map(card => id(card.board)).filter(Boolean))];
+  const boards = boardIds.length
+    ? await Board.find({ workspaceId, _id: { $in: boardIds } }).select('name department workspaceId').lean()
+    : [];
+  const boardMap = new Map(boards.map(board => [id(board), board]));
+
+  for (const row of validRows) {
+    const card = cardMap.get(id(row.task));
+    if (!card) continue;
+    const entry = (card.loggedTime || []).find(item => id(item) === id(row._id));
+    if (!entry) continue;
+    const board = boardMap.get(id(card.board)) || { _id: card.board, name: row.projectName || '', department: null, workspaceId };
+    try {
+      await emitTimeEntryWebhook({
+        operation: 'added',
+        entryType: 'logged',
+        entityType: 'task',
+        entity: card,
+        task: card,
+        board,
+        actor: actor || { _id: userId },
+        currentEntry: entry,
+      });
+    } catch (error) {
+      logger.warn('Failed to dispatch auto-tracked logged time webhook', {
+        workspaceId: id(workspaceId),
+        taskId: id(card),
+        entryId: id(entry),
+        error: error.message,
+      });
+    }
+  }
+}
+
 export async function publishCheckoutLoggedTime(attendance) {
   const work = await WorkSession.findOne({ workspaceId: attendance.workspaceId, user: attendance.user,
     attendanceSession: attendance._id, loggedTimeFinalizedAt: { $ne: null } })
-    .select('loggedTimeResults.task loggedTimeResults.status').lean();
-  if (work) await publishLoggedTime(attendance.workspaceId, [...new Set(work.loggedTimeResults.map(row => id(row.task)))]);
+    .select('loggedTimeResults._id loggedTimeResults.task loggedTimeResults.projectName loggedTimeResults.status').lean();
+  if (!work) return;
+  await publishLoggedTime(attendance.workspaceId, [...new Set(work.loggedTimeResults.map(row => id(row.task)))]);
+  await emitAutoLoggedTimeWebhooks(attendance.workspaceId, attendance.user, work.loggedTimeResults);
 }
 
 export async function getLoggedTimeReviews(workspaceId, user, task) {
@@ -202,6 +255,7 @@ export async function getLoggedTimeReviews(workspaceId, user, task) {
 }
 
 export async function resolveLoggedTimeReview({ workspaceId, user, task, entryId, decision, extraMinutes }) {
+  let postedReviewRow = null;
   const transaction = await mongoose.startSession();
   try {
     await transaction.withTransaction(async () => {
@@ -228,6 +282,9 @@ export async function resolveLoggedTimeReview({ workspaceId, user, task, entryId
           $push: { loggedTime: autoEntry(work, { ...row, durationMs, description }) }
         }, { session: transaction });
         status = saved?.matchedCount ? 'POSTED' : 'UNAVAILABLE';
+        if (status === 'POSTED') {
+          postedReviewRow = { ...row, status: 'POSTED' };
+        }
       }
       await WorkSession.updateOne({ workspaceId, user, _id: work._id, 'loggedTimeResults._id': row._id }, {
         $set: { 'loggedTimeResults.$.status': status, 'loggedTimeResults.$.durationMs': durationMs }
@@ -236,7 +293,12 @@ export async function resolveLoggedTimeReview({ workspaceId, user, task, entryId
   } finally {
     await transaction.endSession();
   }
-  try { await publishLoggedTime(workspaceId, [task]); } catch { /* Reopening the card reads the committed review. */ }
+  try {
+    await publishLoggedTime(workspaceId, [task]);
+    if (postedReviewRow) {
+      await emitAutoLoggedTimeWebhooks(workspaceId, user, [postedReviewRow]);
+    }
+  } catch { /* Reopening the card reads the committed review. */ }
 }
 
 export async function validateManualInterval({ workspaceId, user, task, entry, dbSession, manualRows = [] }) {
